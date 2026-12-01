@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **2.0.9**
+    - A push cancels the running pipeline of an earlier commit of the same branch
+
 - 2026-12-01 **2.0.8**
     - A forward with a base path also serves the base path without the trailing slash: a POST to `/alert` reaches the backend with its body, under the same authentication as `/alert/`; before, the proxy answered it with a 301 to `/alert/`, which Alertmanager and Grafana do not follow, so their alerts never arrived
     - A browser in a language without its own maintenance page, such as French, gets the English one; it got a 404 before
