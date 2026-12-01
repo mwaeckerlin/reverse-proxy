@@ -1,0 +1,66 @@
+version: 1
+metadata:
+  name: reverse-proxy OIDC test
+entries:
+  - model: authentik_core.group
+    id: rp-users
+    identifiers:
+      name: rp-users
+    attrs:
+      is_superuser: false
+  - model: authentik_core.group
+    id: rp-admins
+    identifiers:
+      name: rp-admins
+    attrs:
+      is_superuser: false
+  - model: authentik_core.user
+    identifiers:
+      username: rp-user
+    attrs:
+      name: Proxy User
+      email: rp-user@example.org
+      password: !Env RP_USER_PASSWORD
+      groups:
+        - !KeyOf rp-users
+  - model: authentik_core.user
+    identifiers:
+      username: rp-admin
+    attrs:
+      name: Proxy Admin
+      email: rp-admin@example.org
+      password: !Env RP_USER_PASSWORD
+      groups:
+        - !KeyOf rp-users
+        - !KeyOf rp-admins
+  - model: authentik_providers_oauth2.oauth2provider
+    id: provider
+    identifiers:
+      name: reverse-proxy
+    attrs:
+      client_id: reverse-proxy
+      client_type: confidential
+      grant_types: [authorization_code]
+      client_secret: !Env RP_OIDC_CLIENT_SECRET
+      redirect_uris:
+        - matching_mode: strict
+          url: http://protected:8080/oauth2/callback
+        - matching_mode: strict
+          url: http://groupwall:8080/oauth2/callback
+        - matching_mode: strict
+          url: https://secure:8443/oauth2/callback
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+      sub_mode: user_username
+      issuer_mode: per_provider
+  - model: authentik_core.application
+    identifiers:
+      slug: reverse-proxy
+    attrs:
+      name: reverse-proxy
+      provider: !KeyOf provider

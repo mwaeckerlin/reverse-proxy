@@ -18,18 +18,29 @@ x-backend: &backend
     PHP_FPM_HOST: php-fpm
     PHP_FPM_PORT: "9000"
   depends_on:
-    - php-fpm
+    test-files:
+      condition: service_completed_successfully
+    php-fpm:
+      condition: service_started
 
 # Every proxy is the same image; only its configuration source differs.
 x-proxy: &proxy
   image: mwaeckerlin/reverse-proxy
   depends_on:
-    - localserver
-    - demo
-    - test
-    - doesnotrun
-    - redirector
-    - slow
+    test-files:
+      condition: service_completed_successfully
+    localserver:
+      condition: service_started
+    demo:
+      condition: service_started
+    test:
+      condition: service_started
+    doesnotrun:
+      condition: service_started
+    redirector:
+      condition: service_started
+    slow:
+      condition: service_started
 
 # DH parameters are generated at start; a tiny key keeps these HTTP-only tests
 # fast (they never terminate TLS, so the size is irrelevant here).
@@ -67,13 +78,35 @@ services:
       # for the hosts listed here
       PROXY_REDIRECT_OFF: redirect-off
 
+  # --- the files the proxies and backends read: an empty volume takes the
+  #     content its first container has at the mount point, here the files of
+  #     this directory copied into the image, so no host directory is mounted
+  test-files:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM mwaeckerlin/very-base
+        COPY config /files/config
+        COPY config-mixed /files/config-mixed
+        COPY basic-auth /files/basic-auth
+        COPY apps /files/apps
+    user: "65534:65534"
+    command: ["true"]
+    volumes:
+      - file-config:/files/config
+      - mixed-config:/files/config-mixed
+      - basic-auth:/files/basic-auth
+      - app-localserver:/files/apps/localserver
+      - app-demo:/files/apps/demo
+      - app-test:/files/apps/test
+
   # --- configuration via a mounted file only -----------------------------
   revproxy-file:
     <<: *proxy
     environment:
       <<: *dhparam
     volumes:
-      - ./config:/config:ro
+      - file-config:/config:ro
 
   # --- configuration via environment AND file (file wins on conflict) ----
   revproxy-mixed:
@@ -84,7 +117,7 @@ services:
         mixedenv localserver:8080
         conflict localserver:8080
     volumes:
-      - ./config-mixed:/config:ro
+      - mixed-config:/config:ro
 
   # --- forward protected by basic-auth -----------------------------------
   revproxy-auth:
@@ -94,7 +127,7 @@ services:
       FORWARD: |-
         secret localserver:8080
     volumes:
-      - ./basic-auth:/etc/nginx/basic-auth:ro
+      - basic-auth:/etc/nginx/basic-auth:ro
 
   # --- the same with an own realm name -------------------------------------
   revproxy-auth-realm:
@@ -105,7 +138,7 @@ services:
       FORWARD: |-
         secret localserver:8080
     volumes:
-      - ./basic-auth:/etc/nginx/basic-auth:ro
+      - basic-auth:/etc/nginx/basic-auth:ro
 
   # --- a realm that tries to switch the protection off by closing the quote;
   #     it must be refused with a warning, the protection stays -------------
@@ -117,7 +150,7 @@ services:
       FORWARD: |-
         secret localserver:8080
     volumes:
-      - ./basic-auth:/etc/nginx/basic-auth:ro
+      - basic-auth:/etc/nginx/basic-auth:ro
 
   # --- basic-auth from BASIC_AUTH and BASIC_AUTH_FILE (password secretpass
   #     for every user); the first entry tries to leave the directory and must
@@ -169,17 +202,17 @@ services:
   localserver:
     <<: *backend
     volumes:
-      - ./apps/localserver:/app:ro
+      - app-localserver:/app:ro
 
   demo:
     <<: *backend
     volumes:
-      - ./apps/demo:/app:ro
+      - app-demo:/app:ro
 
   test:
     <<: *backend
     volumes:
-      - ./apps/test:/app:ro
+      - app-test:/app:ro
 
   php-fpm:
     image: php:8-fpm-alpine
@@ -264,6 +297,12 @@ services:
 
 volumes:
   reloadcfg:
+  file-config:
+  mixed-config:
+  basic-auth:
+  app-localserver:
+  app-demo:
+  app-test:
 
 configs:
   basic-auth-file:

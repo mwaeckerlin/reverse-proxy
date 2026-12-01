@@ -1,0 +1,6 @@
+pytest>=8.0
+# the extra brings pytest-base-url, whose base_url fixture replaces the fallback
+# of pytest-playwright 0.10.0 that pytest 9.2 warns about
+pytest-playwright[base-url]>=0.10.0
+playwright==1.60.0
+pytest-timeout>=2.3

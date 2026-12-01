@@ -47,6 +47,24 @@ _expect() {
     _pass "${name}"
 }
 
+# _location OUTPUT MATCH : the directives of `location MATCH {` in the rendered
+# configuration, without the line that opens it
+_location() {
+    local match="${2//\//\\/}"
+    sed -n "/^  location ${match} {\$/,/^  }\$/p" <<< "$1" | tail -n +2
+}
+
+# _robots NAME OUTPUT VALUE : the template of mwaeckerlin/nginx renders
+# X-Robots-Tag with exactly this value
+_robots() {
+    local name="$1" output="$2" value="$3"
+    if grep -qE "add_header X-Robots-Tag +\"${value}\" +always;" <<< "${output}"; then
+        _pass "${name}"
+    else
+        _fail "${name}" "no 'add_header X-Robots-Tag \"${value}\" always;' in the effective configuration"
+    fi
+}
+
 echo "==> Config contract: settings from the environment"
 
 if ! docker image inspect "${IMAGE}" > /dev/null 2>&1; then
@@ -63,6 +81,12 @@ proxy_read_timeout 86400;
 proxy_send_timeout 1200;
 send_timeout 1200;
 https "max-age=31536000";'
+    _robots robots_tag_default "${DEFAULTS}" 'noindex, nofollow'
+
+    ROBOTS=$(_effective -e "X_ROBOTS_TAG=googlebot: noindex, nofollow")
+    _robots robots_tag_from_environment "${ROBOTS}" 'googlebot: noindex, nofollow'
+    EMPTY_ROBOTS=$(_effective -e X_ROBOTS_TAG=)
+    _robots robots_tag_empty "${EMPTY_ROBOTS}" ''
 
     SET=$(_effective -e WORKER_CONNECTIONS=512 -e KEEPALIVE_TIMEOUT=30s \
         -e CLIENT_MAX_BODY_SIZE=5m -e CLIENT_BODY_BUFFER_SIZE=64k -e "PROXY_BUFFERS=16 8k" \
@@ -80,7 +104,9 @@ send_timeout 90;
 https "max-age=600";'
 
     INVALID=$(_effective -e "PROXY_READ_TIMEOUT=10; return 200 injected" -e HSTS_MAX_AGE=forever \
-        -e "PROXY_BUFFERS=many" -e CLIENT_MAX_BODY_SIZE=1x)
+        -e "PROXY_BUFFERS=many" -e CLIENT_MAX_BODY_SIZE=1x \
+        -e 'X_ROBOTS_TAG=noindex" always; add_header X-Evil "1')
+    _robots invalid_robots_tag_falls_back "${INVALID}" 'noindex, nofollow'
     _expect invalid_settings_fall_back "${INVALID}" 'proxy_read_timeout 86400;
 https "max-age=31536000";
 proxy_buffers 32 4k;
@@ -88,11 +114,185 @@ client_max_body_size 0;
 ignoring invalid PROXY_READ_TIMEOUT=10; return 200 injected, using 86400
 ignoring invalid HSTS_MAX_AGE=forever, using 31536000
 ignoring invalid PROXY_BUFFERS=many, using 32 4k
-ignoring invalid CLIENT_MAX_BODY_SIZE=1x, using 0'
-    if grep -q 'return 200 injected' <<< "$(grep -v 'ignoring invalid' <<< "${INVALID}")"; then
+ignoring invalid CLIENT_MAX_BODY_SIZE=1x, using 0
+ignoring invalid X_ROBOTS_TAG=noindex" always; add_header X-Evil "1, using noindex, nofollow'
+    if grep -qE 'return 200 injected|X-Evil' <<< "$(grep -v 'ignoring invalid' <<< "${INVALID}")"; then
         _fail "invalid_settings_not_injected" "the invalid value reached the configuration"
     else
         _pass "invalid_settings_not_injected"
+    fi
+
+    OIDC_FORWARD='FORWARD=example.org backend:8080
+open.example.org backend:8080
+group.example.org backend:8080/app'
+    OIDC_ENTRIES='OIDC_AUTH=example.org oauth2-proxy:4180
+group.example.org https://oauth2-proxy:4443 admins,ops
+bad;host oauth2-proxy:4180
+bad..host oauth2-proxy:4180
+noport.example.org oauth2-proxy
+badport.example.org oauth2-proxy:99999
+open.example.org oauth2-proxy:4180 a"b
+example.org/x other-proxy:4180'
+    OIDC=$(_effective -e "${OIDC_FORWARD}" -e "${OIDC_ENTRIES}")
+    _expect oidc_auth_rendered "${OIDC}" 'auth_request /oauth2/auth;
+set $oidc_auth_args "";
+set $oidc_auth_args "allowed_groups=admins,ops";
+error_page 401 = /oauth2/start;
+error_page 500 =502 /502.html;
+proxy_set_header X-Auth-Request-User $oidc_user;
+proxy_set_header X-Auth-Request-Groups $oidc_groups;
+set $oauth2_proxy oauth2-proxy:4180;
+set $oauth2_proxy oauth2-proxy:4443;
+proxy_pass https://$oauth2_proxy/oauth2/auth?$oidc_auth_args;
+proxy_set_header X-Auth-Request-Redirect $oidc_redirect;
+proxy_set_header X-Auth-Request-User "";'
+    _expect oidc_auth_invalid_ignored "${OIDC}" 'ignoring invalid OIDC_AUTH entry for bad;host
+ignoring invalid OIDC_AUTH entry for bad..host
+ignoring invalid OIDC_AUTH entry for noport.example.org
+ignoring invalid OIDC_AUTH entry for badport.example.org
+ignoring invalid OIDC_AUTH entry for open.example.org
+ignoring OIDC_AUTH entry for example.org/x: host example.org already uses the oauth2-proxy http://oauth2-proxy:4180'
+    if grep -qE 'bad;host|bad\.\.host|noport|badport|a"b|other-proxy' <<< "$(grep -v 'OIDC_AUTH entry' <<< "${OIDC}")"; then
+        _fail "oidc_auth_invalid_not_injected" "an invalid entry reached the configuration"
+    elif ! grep -qF 'set $oauth2_proxy oauth2-proxy:4180;' <<< "${OIDC}"; then
+        _fail "oidc_auth_invalid_not_injected" "the valid entries beside the invalid ones are not in effect"
+    else
+        _pass "oidc_auth_invalid_not_injected"
+    fi
+
+    PASS_HEADERS=$(_effective -e "${OIDC_FORWARD}" -e "${OIDC_ENTRIES}" -e OIDC_AUTH_STRIP_HEADERS=off)
+    if grep -qF 'proxy_set_header X-Auth-Request-User "";' <<< "${PASS_HEADERS}" \
+        || ! grep -qF 'proxy_set_header X-Auth-Request-User $oidc_user;' <<< "${PASS_HEADERS}"; then
+        _fail "oidc_auth_strip_headers_off" "hosts without OIDC still strip the headers, or OIDC hosts lost them"
+    else
+        _pass "oidc_auth_strip_headers_off"
+    fi
+    BAD_SWITCH=$(_effective -e "${OIDC_FORWARD}" -e "${OIDC_ENTRIES}" -e OIDC_AUTH_STRIP_HEADERS=maybe)
+    _expect oidc_auth_strip_headers_invalid "${BAD_SWITCH}" 'ignoring invalid OIDC_AUTH_STRIP_HEADERS=maybe, using on
+proxy_set_header X-Auth-Request-User "";'
+
+    # without a valid OIDC_AUTH entry the configuration of every host stays as it was
+    ONLY_INVALID=$(_effective -e "OIDC_AUTH=bad;host oauth2-proxy:4180")
+    if grep -qE 'X-Auth-Request|auth_request|location /oauth2/' <<< "${DEFAULTS}"; then
+        _fail "oidc_auth_absent_changes_nothing" "OIDC directives without OIDC_AUTH"
+    elif grep -qE 'X-Auth-Request-User|auth_request|location /oauth2/' <<< "$(grep -v 'OIDC_AUTH entry' <<< "${ONLY_INVALID}")"; then
+        _fail "oidc_auth_absent_changes_nothing" "OIDC directives with only an invalid OIDC_AUTH entry"
+    elif ! grep -qF 'proxy_pass http://$tourl:8080;' <<< "${DEFAULTS}"; then
+        _fail "oidc_auth_absent_changes_nothing" "the forward of example.org is missing"
+    else
+        _pass "oidc_auth_absent_changes_nothing"
+    fi
+
+    EXEMPT=$(_effective -e 'FORWARD=example.org backend:8080
+example.org/alert backend:8080/alert' -e 'OIDC_AUTH=example.org oauth2-proxy:4180
+example.org/alert off
+unused.example.org oauth2-proxy:4180
+offhost.example.org off')
+    if [[ "$(grep -c 'auth_request /oauth2/auth;' <<< "${EXEMPT}")" -ne 1 ]] \
+        || [[ "$(grep -c 'proxy_set_header X-Auth-Request-User "";' <<< "${EXEMPT}")" -ne 2 ]] \
+        || ! grep -qF 'location /alert/ {' <<< "${EXEMPT}"; then
+        _fail "oidc_auth_off_exempts_base_path" "/ must ask the oauth2-proxy, /alert and /alert/ must strip the headers without asking"
+    else
+        _pass "oidc_auth_off_exempts_base_path"
+    fi
+    _expect oidc_auth_unused_entry_warned "${EXEMPT}" 'OIDC_AUTH entry for unused.example.org matches no FORWARD rule and protects nothing
+ignoring invalid OIDC_AUTH entry for offhost.example.org: off exempts a base path, <host>/<base> off'
+    if grep -qF 'OIDC_AUTH entry for example.org/alert matches no FORWARD rule' <<< "${EXEMPT}"; then
+        _fail "oidc_auth_used_entry_not_warned" "a used entry was named as unused"
+    else
+        _pass "oidc_auth_used_entry_not_warned"
+    fi
+
+    # every client copy of a user header and the cookies of the oauth2-proxy
+    # stay away from the backends of a host with OIDC
+    _expect oidc_auth_user_headers_and_cookie_removed "${EXEMPT}" 'proxy_set_header X-Forwarded-User "";
+proxy_set_header X-Forwarded-Preferred-Username "";
+proxy_set_header X-Auth-Request-Preferred-Username "";
+proxy_set_header Remote-User "";
+proxy_set_header Cookie $oidc_backend_cookie;
+map $oidc_cookie_4 $oidc_backend_cookie {'
+    if [[ "$(grep -c 'proxy_set_header Cookie $oidc_backend_cookie;' <<< "${EXEMPT}")" -ne 3 ]]; then
+        _fail "oidc_auth_cookie_removed_on_every_location" "/, /alert and /alert/ must all forward the Cookie header without the oauth2-proxy cookies"
+    else
+        _pass "oidc_auth_cookie_removed_on_every_location"
+    fi
+
+    EXEMPT_PASS=$(_effective -e 'FORWARD=example.org backend:8080
+example.org/alert backend:8080/alert
+example.org/oauth2 backend:8080
+other.example.org backend:8080' -e 'REDIRECT=example.org/oauth2 elsewhere.example' -e 'OIDC_AUTH=example.org oauth2-proxy:4180
+example.org/alert off' -e OIDC_AUTH_STRIP_HEADERS=off)
+    if ! grep -qF 'ignoring REDIRECT rule for example.org/oauth2: /oauth2/ of a host with OIDC_AUTH belongs to its oauth2-proxy' <<< "${EXEMPT_PASS}" \
+        || grep -qF 'rewrite ^/oauth2' <<< "${EXEMPT_PASS}"; then
+        _fail "oidc_auth_oauth2_redirect_refused" "a REDIRECT rule for /oauth2 of an OIDC host must be refused with a warning"
+    else
+        _pass "oidc_auth_oauth2_redirect_refused"
+    fi
+    if [[ "$(grep -c 'proxy_set_header Cookie $oidc_backend_cookie;' <<< "${EXEMPT_PASS}")" -ne 4 ]]; then
+        _fail "oidc_auth_cookie_removed_on_every_host" "/, /alert, /alert/ and the host without an entry must all forward the Cookie header without the oauth2-proxy cookies"
+    else
+        _pass "oidc_auth_cookie_removed_on_every_host"
+    fi
+    COOKIE_NAME=$(_effective -e 'FORWARD=example.org backend:8080' -e 'OIDC_AUTH=example.org oauth2-proxy:4180' -e OIDC_AUTH_COOKIE_NAME=_my_session)
+    BAD_COOKIE_NAME=$(_effective -e 'FORWARD=example.org backend:8080' -e 'OIDC_AUTH=example.org oauth2-proxy:4180' -e 'OIDC_AUTH_COOKIE_NAME=x|.*')
+    if ! grep -qF '"~(?:^|;\s*)_my_session" "";' <<< "${COOKIE_NAME}" \
+        || ! grep -qF '"~(?:^|;\s*)_oauth2_proxy" "";' <<< "${BAD_COOKIE_NAME}" \
+        || ! grep -qF 'ignoring invalid OIDC_AUTH_COOKIE_NAME=x|.*, using _oauth2_proxy' <<< "${BAD_COOKIE_NAME}"; then
+        _fail "oidc_auth_cookie_name" "OIDC_AUTH_COOKIE_NAME must name the removed cookies, and an invalid name must fall back to _oauth2_proxy"
+    else
+        _pass "oidc_auth_cookie_name"
+    fi
+    if [[ "$(grep -c 'proxy_set_header X-Auth-Request-User "";' <<< "${EXEMPT_PASS}")" -ne 2 ]]; then
+        _fail "oidc_auth_exempt_path_always_strips" "with OIDC_AUTH_STRIP_HEADERS=off, /alert and /alert/ of the OIDC host must remove the headers and other.example.org must pass them"
+    else
+        _pass "oidc_auth_exempt_path_always_strips"
+    fi
+    if ! grep -qF 'ignoring FORWARD rule for example.org/oauth2: /oauth2/ of a host with OIDC_AUTH belongs to its oauth2-proxy' <<< "${EXEMPT_PASS}" \
+        || [[ "$(grep -c 'location /oauth2/ {' <<< "${EXEMPT_PASS}")" -ne 1 ]]; then
+        _fail "oidc_auth_oauth2_forward_refused" "a FORWARD rule for /oauth2 of an OIDC host must be refused with a warning"
+    else
+        _pass "oidc_auth_oauth2_forward_refused"
+    fi
+
+    # a base path is served with and without the trailing slash by the same
+    # directives, so /alert gets no 301 to /alert/; /alertx is no base path
+    BASE=$(_effective -e 'FORWARD=example.org backend:8080
+example.org/alert backend:8080/alert
+example.org/app backend:8080' -e 'OIDC_AUTH=example.org oauth2-proxy:4180
+example.org/alert off')
+    ALERT_EXACT=$(_location "${BASE}" '= /alert')
+    ALERT_SLASH=$(_location "${BASE}" '/alert/')
+    APP_EXACT=$(_location "${BASE}" '= /app')
+    APP_SLASH=$(_location "${BASE}" '/app/')
+    if [[ -z "${ALERT_EXACT}" || "${ALERT_EXACT}" != "${ALERT_SLASH}" ]] \
+        || [[ -z "${APP_EXACT}" || "${APP_EXACT}" != "${APP_SLASH}" ]]; then
+        _fail "base_path_without_slash" "location = /alert and = /app must carry the directives of /alert/ and /app/"
+    elif ! grep -qF 'proxy_set_header X-Auth-Request-User "";' <<< "${ALERT_EXACT}" \
+        || ! grep -qF 'proxy_set_header Cookie $oidc_backend_cookie;' <<< "${ALERT_EXACT}" \
+        || grep -qF 'auth_request' <<< "${ALERT_EXACT}" \
+        || ! grep -qF 'auth_request /oauth2/auth;' <<< "${APP_EXACT}"; then
+        _fail "base_path_without_slash" "= /alert must be exempted with the headers and cookies removed, = /app protected"
+    elif grep -qE '^ *location (/alert|/app) \{' <<< "${BASE}" || grep -qF 'location = / {' <<< "${BASE}"; then
+        _fail "base_path_without_slash" "a prefix location without the slash would also take /alertx; the host root needs no exact location"
+    else
+        _pass "base_path_without_slash"
+    fi
+
+    if [[ "$(grep -cF 'if ($request_uri ~* "^[^?]*(/|\x5c|%2f|%5c)(\.|%2e){1,2}(/|\x5c|%2f|%5c|;|%3b|\?|$)") {' <<< "${DEFAULTS}")" -lt 1 ]]; then
+        _fail "dot_segments_refused" "the server of example.org does not refuse dot segments"
+    else
+        _pass "dot_segments_refused"
+    fi
+
+    BOTH=$(_effective -e "FORWARD=both.example.org backend:8080" \
+        -e "BASIC_AUTH=both.example.org tester:\$apr1\$Xy9pQ2mn\$pYU9MCeo8MzT0F8vO5u3Q/" \
+        -e "OIDC_AUTH=both.example.org oauth2-proxy:4180")
+    if ! grep -qF 'ignoring OIDC_AUTH for both.example.org: basic authentication protects it already, remove one of the two' <<< "${BOTH}"; then
+        _fail "oidc_auth_refused_beside_basic_auth" "no warning for the host named in BASIC_AUTH and OIDC_AUTH"
+    elif grep -qF 'auth_request /oauth2/auth;' <<< "${BOTH}" || ! grep -qF 'auth_basic "both.example.org";' <<< "${BOTH}"; then
+        _fail "oidc_auth_refused_beside_basic_auth" "the host is not protected by basic authentication alone"
+    else
+        _pass "oidc_auth_refused_beside_basic_auth"
     fi
 fi
 

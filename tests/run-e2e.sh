@@ -8,6 +8,8 @@ set -euo pipefail
 
 COMPOSE="tests/e2e/docker-compose.yml"
 cd "$(dirname "$0")/.."
+# one stack per checkout, so the cleanup never removes the stack of another one
+export COMPOSE_PROJECT_NAME="reverse-proxy-e2e-$(pwd | sha1sum | cut -c1-8)"
 
 cleanup() {
     docker compose -f "$COMPOSE" down -v --remove-orphans 2>/dev/null || true

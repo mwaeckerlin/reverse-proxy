@@ -16,6 +16,24 @@ services:
       PEBBLE_VA_ALWAYS_VALID: "1"
       PEBBLE_VA_NOSLEEP: "1"
 
+  # The files the services read: an empty volume takes the content its first
+  # container has at the mount point, here the files of this directory copied
+  # into the image, so no host directory is mounted.
+  test-files:
+    build:
+      context: .
+      additional_contexts:
+        app: ./app
+      dockerfile_inline: |
+        FROM mwaeckerlin/very-base
+        COPY pebble.minica.pem dhparam.pem /files/test-files/
+        COPY --from=app . /files/app/
+    user: "65534:65534"
+    command: ["true"]
+    volumes:
+      - test-files:/files/test-files
+      - app:/files/app
+
   # Named volumes start out owned by root; letsencrypt and the proxy both run as
   # "somebody", so make the shared paths writable/readable for that user first.
   fix-permission:
@@ -35,15 +53,17 @@ services:
         condition: service_started
       fix-permission:
         condition: service_completed_successfully
+      test-files:
+        condition: service_completed_successfully
     environment:
       DOMAINS: "secure.example.com hsts.example.com"
       PREFIXES: ""
       EMAIL: "test@example.com"
       MODE: "webroot"
       OPTIONS: "--server https://pebble:14000/dir"
-      LEGO_CA_CERTIFICATES: "/pebble.minica.pem"
+      LEGO_CA_CERTIFICATES: "/test-files/pebble.minica.pem"
     volumes:
-      - ./pebble.minica.pem:/pebble.minica.pem:ro
+      - test-files:/test-files:ro
       - certificates:/etc/letsencrypt
       - acme:/acme
 
@@ -56,18 +76,20 @@ services:
         condition: service_started
       fix-permission:
         condition: service_completed_successfully
+      test-files:
+        condition: service_completed_successfully
     environment:
       FORWARD: |-
         secure.example.com backend:8080
       # Use the committed, valid test DH parameters instead of generating them
       # at start: fast, and avoids the "dh key too small" of a tiny generated key.
-      DHPARAM_FILE: /dhparam.pem
+      DHPARAM_FILE: /test-files/dhparam.pem
     networks:
       default:
         aliases:
           - secure.example.com
     volumes:
-      - ./dhparam.pem:/dhparam.pem:ro
+      - test-files:/test-files:ro
       - certificates:/etc/letsencrypt
       - acme:/acme
 
@@ -83,17 +105,19 @@ services:
         condition: service_started
       fix-permission:
         condition: service_completed_successfully
+      test-files:
+        condition: service_completed_successfully
     environment:
       FORWARD: |-
         hsts.example.com backend:8080
-      DHPARAM_FILE: /dhparam.pem
+      DHPARAM_FILE: /test-files/dhparam.pem
       HSTS_MAX_AGE: "600"
     networks:
       default:
         aliases:
           - hsts.example.com
     volumes:
-      - ./dhparam.pem:/dhparam.pem:ro
+      - test-files:/test-files:ro
       - certificates:/etc/letsencrypt
       - acme:/acme
 
@@ -104,9 +128,12 @@ services:
       PHP_FPM_HOST: php-fpm
       PHP_FPM_PORT: "9000"
     volumes:
-      - ./app:/app:ro
+      - app:/app:ro
     depends_on:
-      - php-fpm
+      test-files:
+        condition: service_completed_successfully
+      php-fpm:
+        condition: service_started
 
   php-fpm:
     image: php:8-fpm-alpine
@@ -130,3 +157,5 @@ services:
 volumes:
   certificates:
   acme:
+  test-files:
+  app:

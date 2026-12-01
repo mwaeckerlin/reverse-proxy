@@ -1,7 +1,18 @@
 # Changelog
 
+- 2026-12-01 **2.0.8**
+    - A forward with a base path also serves the base path without the trailing slash: a POST to `/alert` reaches the backend with its body, under the same authentication as `/alert/`; before, the proxy answered it with a 301 to `/alert/`, which Alertmanager and Grafana do not follow, so their alerts never arrived
+    - A browser in a language without its own maintenance page, such as French, gets the English one; it got a 404 before
+    - A forwarded host, or one of its base paths, can require a sign-in at an OpenID Connect identity provider such as Authentik: `OIDC_AUTH` names per host and base path an oauth2-proxy and optionally the groups whose members pass; the backend receives the user, email and groups in `X-Auth-Request-User`, `X-Auth-Request-Email` and `X-Auth-Request-Groups`, WebSockets keep working, and a location with basic authentication keeps it and refuses an OIDC entry with a warning
+    - `<host>/<base> off` in `OIDC_AUTH` exempts a base path from the sign-in of its host, such as a webhook with its own token; an `OIDC_AUTH` entry that no forward rule reaches is named in a warning
+    - With a valid `OIDC_AUTH` entry, the proxy removes every client copy of the user headers, `X-Auth-Request-*`, `X-Forwarded-User` and its kind and `Remote-User`, so no backend can be given a forged user; on a host with an entry it always does and also keeps the session cookies of the oauth2-proxy away from the backend, on a host without one `OIDC_AUTH_STRIP_HEADERS=off` passes the headers, and without a valid entry nothing changes
+    - `OIDC_AUTH_COOKIE_NAME` names the cookies of the oauth2-proxy, default `_oauth2_proxy`; while OIDC is in use they never reach a backend of any host, and a request with more of them than the proxy removes reaches the backend without cookies
+    - A path with a dot segment, `/../` or `/./`, also behind or before a backslash, before a semicolon, or percent encoded, answers 400; before, `/session/../alert/x` took the rule of `/alert/` without the sign-in or basic authentication of `/`, and a backend that routes the raw path served `/session`
+    - `BIND_ADDRESS` limits the ports that the compose file of this repository and the examples of the README publish to one address of the host, `127.0.0.1` for the local machine alone; without it they stay on every address, IPv4 and IPv6, as before
+    - The answer to an unconfigured host carries `X-Robots-Tag: noindex, nofollow`; `X_ROBOTS_TAG` sets another value, an empty one leaves the header out, and a value with other characters than letters, digits, spaces and `,:._+/-` is replaced by the default with a warning
+
 - 2026-10-24 **2.0.7**
-    - The HTTPS test starts its second proxy after the first: both fill the empty certificate volume from the image, and two at once failed on the GitHub runner with «mkdir …/live: file exists»
+    - The HTTPS test starts its second proxy after the first: both fill the empty certificate volume from the image, and two at once failed on the GitHub runner with «mkdir …/live: file exists»
 
 - 2026-10-23 **2.0.6**
     - Only the ACME challenge below `/.well-known/acme-challenge/` is answered by the proxy; every other path below `/.well-known/` reaches the backend, as Nextcloud needs it for `webfinger`, `nodeinfo`, `caldav` and `carddav`, which its administration reported as missing
@@ -36,7 +47,7 @@
         - Rules are read from the environment variables `FORWARD` and `REDIRECT` and/or from a mounted file `/config/reverse-proxy.conf`.
         - Both sources are combined; if the same host is defined in both, the file wins.
         - The configuration file is watched and applied immediately on change, the same way certificate changes are.
-    - Simplified configuration file syntax: the `--forward` / `--redirect` prefix is dropped; write `forward …` / `redirect …`.
+    - Simplified configuration file syntax: the `--forward` / `--redirect` prefix is dropped; write `forward …` / `redirect …`.
     - Forwarded hosts can again be protected with HTTP basic authentication by mounting a htpasswd file under `/etc/nginx/basic-auth`.
     - New certificates and renewals are now detected reliably, including newly added domains, and applied without downtime.
     - The Diffie-Hellman parameters are generated once when the container first starts (strong by default) and kept, instead of a weak placeholder baked into the image; a ready-made file can be provided to skip generation.

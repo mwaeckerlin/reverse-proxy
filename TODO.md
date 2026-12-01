@@ -4,4 +4,10 @@ One line per task, newest on top: date, status, who asked. An entry is removed w
 
 ## Maintainer orders
 
-Nothing open.
+- 2026-11-29, open, later as separate work in each project, session mwaeckerlin: let the tools behind the OIDC forward-auth (F22) accept it
+    - `vscode`: the image starts code-server with `--auth password` and exits without `PASSWORD`; it needs a setting for `--auth none` behind the proxy
+    - `opencode`: `/alert` with its Bearer token stays outside OIDC with the entry `<host>/alert off`; its deployment documentation names that entry
+    - `openclaw`: `OPENCLAW_GATEWAY_AUTH_MODE=trusted-proxy` needs its user-header setting and `OPENCLAW_TRUSTED_PROXIES_JSON` with the proxy address; the alert relay needs `token` mode
+
+- 2026-11-30, open, session mwaeckerlin: test isolation across checkouts: the test stacks build the shared tags `mwaeckerlin/nginx` and `mwaeckerlin/reverse-proxy`, so two checkouts testing at once overwrite each other's image; a per-checkout tag needs a build argument for the base image of the Dockerfile
+- 2026-10-30, open, decision of Marc: `deploy.sh` and `test.sh` call `docker-compose`, write the version `1.0.0` into the script and stand outside the npm scripts and the pipeline; keep or remove

@@ -47,13 +47,15 @@ redirect  old.example.com   example.com
 
 ### Source and target format
 
-- **source**: the externally visible domain name with an optional base path, `domain` or `domain/base`. Requests to `www.<domain>` are redirected to `<domain>`.
+- **source**: the externally visible domain name with an optional base path, `domain` or `domain/base`. Requests to `www.<domain>` are redirected to `<domain>`. A base path is forwarded with and without the trailing slash: `/base` and every path below `/base/` go to the same target under the same authentication. A request to `/base` gets no redirect to `/base/`, so a client that posts to `/base`, such as Alertmanager or Grafana, reaches the backend. `/basex` is no path below `/base` and takes the rule of the host.
 - **target** of a forward: an internal host with optional scheme, port and base path, `host`, `host:port` or `[scheme://]host:port/base`. The target is usually not public, only reachable inside the cloud.
 - **target** of a redirect: the public URL to redirect to.
 
 Rule tokens are validated: only letters, digits and `._:/-` are accepted, and the host part must not be empty. An invalid rule is ignored with a warning in the container log; all other rules stay in effect.
 
-An unconfigured host answers with the *not found* page; a configured forward whose backend is unreachable answers with the *maintenance* page.
+An unconfigured host answers with the *not found* page; a configured forward whose backend is unreachable answers with the *maintenance* page. Both pages exist in English and German, and a browser in another language gets the English one.
+
+A request whose path holds a dot segment answers 400: `.` or `..` after `/` or `\`, followed by `/`, `\`, `;`, `?` or the end of the path, also percent encoded as `%2e`, `%2f`, `%5c` or `%3b`. A backslash counts because URL parsers read it as `/`, a semicolon because servlet containers drop what follows it in a path segment. Dots that form no segment, such as `/a..b`, `/.well-known/` or `?next=/../y` in the query, pass. nginx chooses the rule by the normalised path, while the backend receives the path as the client sent it, so `/session/../alert/x` would otherwise take the rule of `/alert/`, without the sign-in or basic authentication of `/`, and reach `/session` of a backend that routes the raw path.
 
 ### Basic authentication
 
@@ -72,6 +74,111 @@ An entry whose host has other characters than letters, digits and `._:/-`, conta
 
 Basic authentication protects only over HTTPS. Until the certificate exists (or with `SSL=off`) the host is served over plain HTTP and credentials would travel unencrypted, so protect a host once it is served over HTTPS.
 
+### OIDC authentication
+
+A forwarded host can require a sign-in at an OpenID Connect identity provider such as Authentik. This is meant for software that cannot speak OIDC itself: nginx asks an [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/) beside the reverse proxy with `auth_request` on every request. A visitor without a session goes to the identity provider and comes back to the page he asked for. The backend then receives the signed-in user in the request headers `X-Auth-Request-User`, `X-Auth-Request-Email` and `X-Auth-Request-Groups`.
+
+The environment variable `OIDC_AUTH` holds one entry per line, `<host>[/<base>] <oauth2-proxy> [<groups>]`:
+
+```yaml
+environment:
+  OIDC_AUTH: |-
+    code.example.com        oauth2-proxy:4180
+    code.example.com/admin  oauth2-proxy:4180 admins,operators
+```
+
+- `<host>[/<base>]` names the host and optional base path as in `BASIC_AUTH`. An entry for a base path wins over the entry of its host.
+- `<oauth2-proxy>` is the address of the oauth2-proxy, `host:port`, optionally with `http://` or `https://`, default `http://`. All entries of one host name the same oauth2-proxy, because `/oauth2/` of the host and its session cookie belong to one; an entry with another oauth2-proxy for a host that already has one is ignored with a warning.
+- `<groups>` is optional, a comma separated list of letters, digits and `._:-`. Only members of one of these groups pass; every other signed-in user gets 403 with the no-access page of `mwaeckerlin/nginx`, in English or German. Without it every user that the identity provider signs in for the client passes: in Authentik every user of the instance, unless a policy or a group is bound to the application, or `OAUTH2_PROXY_ALLOWED_GROUPS` of the oauth2-proxy limits it.
+- `<host>/<base> off` exempts a base path from the entry of its host: the path is forwarded without a sign-in, such as a webhook that brings its own token. The user headers and the oauth2-proxy cookies of the client are removed there.
+
+```yaml
+environment:
+  FORWARD: |-
+    opencode.example.com        opencode-sandbox:4096
+    opencode.example.com/alert  opencode-sandbox:4096
+  OIDC_AUTH: |-
+    opencode.example.com        oauth2-proxy:4180
+    opencode.example.com/alert  off
+```
+
+An entry that no `FORWARD` rule reaches, such as `example.com/app` without a forward for `example.com/app`, protects nothing; it is logged with a warning that names the entry.
+
+On a host where an entry protects a location, every path below `/oauth2/` goes to the oauth2-proxy: `/oauth2/start` begins the sign-in, `/oauth2/callback` receives the answer of the identity provider, `/oauth2/sign_out` ends the session. A `FORWARD` or `REDIRECT` rule for `<host>/oauth2` or a path below it, on a host with an entry, is ignored with a warning, because it would take the sign-in away from the oauth2-proxy. After the sign-in the oauth2-proxy sends the visitor back to the page he asked for, and to no other site: an `rd` that names a host outside `OAUTH2_PROXY_WHITELIST_DOMAINS`, or a path such as `//evil.example/`, ends on `/` of the host. `/oauth2/sign_out?rd=<URL>` sends the visitor on to `<URL>`, such as the end-session URL of the identity provider; the host of `<URL>` must be listed in `OAUTH2_PROXY_WHITELIST_DOMAINS`. WebSockets keep working, because the browser sends the session cookie with the upgrade request.
+
+A backend reads the user from exactly three headers: `X-Auth-Request-User`, `X-Auth-Request-Email` and `X-Auth-Request-Groups`. On a location that an entry protects they always come from the oauth2-proxy. The proxy removes every client copy of these and of the other headers a backend could take the user from: `X-Auth-Request-Preferred-Username`, `X-Auth-Request-Access-Token`, `X-Auth-Request-Redirect`, `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Access-Token` and `Remote-User`; nginx drops a header with an underscore in its name, such as `X_Auth_Request_User`, anyway. They are removed on every location of a host with an entry, exempted paths included, whatever `OIDC_AUTH_STRIP_HEADERS` says. `OIDC_AUTH_STRIP_HEADERS` decides about the hosts without an entry: with the default `on` the proxy removes these headers there too, so no backend can be given a forged user; `off` passes the client's headers there, for a reverse proxy behind another one that signs the users in. Without a valid `OIDC_AUTH` entry the proxy passes these headers as before.
+
+The session cookie of the oauth2-proxy is valid on every host that oauth2-proxy serves. So, as soon as `OIDC_AUTH` holds a valid entry, the proxy removes from the Cookie header of every forwarded request, on every host, each cookie whose name starts with `OIDC_AUTH_COOKIE_NAME`, default `_oauth2_proxy`, the prefix of the session, its parts and the CSRF cookie; set it to the `OAUTH2_PROXY_COOKIE_NAME` of the oauth2-proxy when that differs. It removes up to four such cookies one by one and passes every other cookie unchanged. When a fifth one is left, the request reaches the backend without any Cookie header. A name with other characters than letters, digits, `_` and `-` is replaced by the default with a warning.
+
+A location that basic authentication protects ignores its `OIDC_AUTH` entry with a warning that names the host, and keeps its basic authentication; remove one of the two. An entry whose host has other characters than letters, digits and `._:/-` or contains `..`, whose oauth2-proxy is no `host:port` with a port from 1 to 65535, or whose groups carry other characters, is ignored with a warning that names the host; every other entry stays in effect. When the oauth2-proxy does not answer, a protected location shows the maintenance page with status 502.
+
+The headers are only as trustworthy as the path to the backend: put each backend on a network it shares with the reverse proxy alone, so no other container can send it a user header. The session cookie is marked secure, so serve the host over HTTPS.
+
+#### Authentik and oauth2-proxy
+
+In Authentik, create an OAuth2/OpenID provider of client type *confidential* with the redirect URI `https://<host>/oauth2/callback` for every protected host, the scopes `openid`, `email` and `profile`, and *Subject mode* "Based on the username", so `X-Auth-Request-User` carries the username; with another subject mode it carries what Authentik sends as `sub`. Create an application for the provider; its slug is part of the issuer URL `https://<authentik>/application/o/<slug>/`. The scope `profile` sends the groups of the user. Store the client secret of the provider and a cookie secret of 16, 24 or 32 random characters (`openssl rand -hex 16`) as Docker secrets:
+
+```yaml
+services:
+  reverse-proxy:
+    image: mwaeckerlin/reverse-proxy
+    ports:
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}80:8080"
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}443:8443"
+    environment:
+      FORWARD: |-
+        code.example.com code-server:8080
+      OIDC_AUTH: |-
+        code.example.com oauth2-proxy:4180 developers
+    networks:
+      - proxy-oauth2
+      - proxy-code-server
+
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy
+    environment:
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: https://auth.example.com/application/o/reverse-proxy/
+      OAUTH2_PROXY_CLIENT_ID: reverse-proxy
+      OAUTH2_PROXY_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      OAUTH2_PROXY_COOKIE_SECRET_FILE: /run/secrets/oidc_cookie_secret
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_SCOPE: openid email profile
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_SESSION_COOKIE_MINIMAL: "true"
+      OAUTH2_PROXY_COOKIE_SAMESITE: lax
+      OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL: "true"
+      OAUTH2_PROXY_WHITELIST_DOMAINS: auth.example.com
+    secrets:
+      - oidc_client_secret
+      - oidc_cookie_secret
+    networks:
+      - proxy-oauth2
+
+  code-server:
+    image: example/code-server
+    networks:
+      - proxy-code-server
+
+secrets:
+  oidc_client_secret:
+    file: secrets/oidc_client_secret
+  oidc_cookie_secret:
+    file: secrets/oidc_cookie_secret
+networks:
+  proxy-oauth2:
+  proxy-code-server:
+```
+
+The oauth2-proxy must reach the issuer URL, and so must the browser. Without `OAUTH2_PROXY_REDIRECT_URL` it builds the callback from the host of each request, so one oauth2-proxy serves every protected host of the reverse proxy. `OAUTH2_PROXY_UPSTREAMS: static://202` makes it answer the checks of nginx and forward nothing itself, `OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256` signs in with PKCE, `OAUTH2_PROXY_SESSION_COOKIE_MINIMAL` keeps the tokens out of the session cookie, so the cookie stays small, and `OAUTH2_PROXY_COOKIE_SAMESITE: lax` keeps other sites from sending the session cookie with their requests; the cookie is `HttpOnly` and `Secure` by default.
+
+To end the Authentik session as well, link sign-out to `/oauth2/sign_out?rd=https://auth.example.com/application/o/reverse-proxy/end-session/`.
+
 ### Other environment variables
 
 - `PROXY_REDIRECT_OFF`: whitespace separated list of `host[/base]` for which nginx `proxy_redirect` is turned off. By default, a redirect of the backend to its internal address (`Location: http://backend:8080/x/`) is rewritten to the public host (`http://<host>:8080/x/`); for the listed entries the header passes unchanged.
@@ -85,13 +192,17 @@ Basic authentication protects only over HTTPS. Until the certificate exists (or 
 - `WORKER_CONNECTIONS`: connections per nginx worker, default `1024`.
 - `KEEPALIVE_TIMEOUT`: how long an idle client connection stays open, default `65` seconds.
 - `HSTS_MAX_AGE`: lifetime of `Strict-Transport-Security` in seconds, default `31536000` (one year); `0` tells browsers to forget the HSTS of the host.
+- `X_ROBOTS_TAG`: value of the header `X-Robots-Tag` on the answer to an unconfigured host, default `noindex, nofollow`; letters, digits, spaces and `,:._+/-`, and an empty value leaves the header out. A forwarded host gets the header of its backend.
 
-Times are seconds, or carry an nginx unit (`ms`, `s`, `m`, `h`, `d`, `w`, `M`, `y`); sizes are bytes, or carry `k`, `m` or `g`. An empty variable takes the default; a value of another form is replaced by the default with a warning in the container log, so it can neither stop the proxy nor add a directive to its configuration.
+Times are seconds, or carry an nginx unit (`ms`, `s`, `m`, `h`, `d`, `w`, `M`, `y`); sizes are bytes, or carry `k`, `m` or `g`. An empty variable takes the default, except `X_ROBOTS_TAG`; a value of another form is replaced by the default with a warning in the container log, so it can neither stop the proxy nor add a directive to its configuration.
 
 ### Security trade-offs
 
 - **No request size limit** (`CLIENT_MAX_BODY_SIZE=0`): uploads of any size reach the backend, as cloud applications need it; a client can fill the temporary space of the proxy. Set a limit where no backend takes large uploads.
 - **Long timeouts** (`PROXY_READ_TIMEOUT=86400`, `PROXY_CONNECT_TIMEOUT`, `PROXY_SEND_TIMEOUT` and `SEND_TIMEOUT` `1200`): long running requests and WebSockets stay open for a day; slow clients and backends hold connections that long. Lower them where no backend needs it.
+- **User headers from the client** (`OIDC_AUTH_STRIP_HEADERS=off`, or no valid `OIDC_AUTH` entry): on locations without OIDC a client can send any `X-Auth-Request-User`, and a backend that trusts it accepts a forged user. Keep the default `on` unless another proxy in front signs the users in and sets these headers.
+- **Unchecked certificate of the oauth2-proxy** (`https://` in an `OIDC_AUTH` entry): the proxy does not verify the certificate of the oauth2-proxy, as for backends. Keep the oauth2-proxy on a network that only the proxy shares.
+- **Unverified email** (`OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true` in the example): Authentik sends `email_verified` false, and without this setting the oauth2-proxy refuses every user. `X-Auth-Request-Email` then carries an address nobody confirmed; let a backend decide by `X-Auth-Request-User` and `X-Auth-Request-Groups`, never by the email.
 
 ### Security headers
 
@@ -99,11 +210,11 @@ The proxy is authoritative for two response headers on forwarded requests: `Refe
 
 ## Ports
 
-The reverse proxy listens on port `8080` for HTTP and `8443` for HTTPS. Map them to the public ports in your compose file, e.g. `80:8080` and `443:8443`.
+The reverse proxy listens on port `8080` for HTTP and `8443` for HTTPS. Map them to the public ports in your compose file, e.g. `80:8080` and `443:8443`. The compose file of this repository and the examples below publish them on every address of the host, IPv4 and IPv6, as long as `BIND_ADDRESS` is unset or empty. `BIND_ADDRESS` limits them to one address of the host: `127.0.0.1` serves the local machine alone, an IPv6 address stands in brackets, such as `[::1]`. `0.0.0.0` publishes on every IPv4 address and on no IPv6 address.
 
 ## Migration from the previous versions
 
-- The old versions passed rules **on the command line / in a file** with a `--` prefix (`--forward …`, `--redirect …`). The prefix is **gone**: in the file, write `forward …` / `redirect …` without `--`.
+- The old versions passed rules **on the command line / in a file** with a `--` prefix (`--forward …`, `--redirect …`). The prefix is **gone**: in the file, write `forward …` / `redirect …` without `--`.
 - The intermediate version configured the rules as **build arguments** and baked them into the image. Configuration is now done again **at runtime** via the `FORWARD`/`REDIRECT` environment variables and/or the `/config/reverse-proxy.conf` file — no image rebuild is needed to change the routing.
 - The container now boots via its default command; a `command: /start.sh` override from an old deployment must be removed.
 - Ports are `8080`/`8443` inside the container — map `80:8080` and `443:8443`.
@@ -117,7 +228,7 @@ services:
   reverse-proxy:
     image: mwaeckerlin/reverse-proxy
     ports:
-      - 8080:8080
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}8080:8080"
     environment:
       FORWARD: |-
         localhost   localserver:8080
@@ -169,8 +280,8 @@ services:
     depends_on:
       - fix-permission
     ports:
-      - '80:8080'
-      - '443:8443'
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}80:8080"
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}443:8443"
     environment:
       FORWARD: |-
         example-service.example.com example-service:4000
@@ -223,8 +334,10 @@ networks:
 
 ## Tests
 
-The image ships an end-to-end test suite driven by pytest against a real `docker compose` stack (`tests/e2e/`), an HTTPS suite with a local ACME server (`tests/e2e-https/`), a headless-image contract check (`tests/image-contract.sh`), the check of the configuration rendered from the environment (`tests/config-contract.sh`) and the check of the feature register ([FEATURES.md](FEATURES.md), [TESTS.md](TESTS.md)). The image is built and published for `linux/amd64` and `linux/arm64` by the reusable workflow of [mwaeckerlin/scratch](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub). Run everything with:
+The image ships an end-to-end test suite driven by pytest against a real `docker compose` stack (`tests/e2e/`), an HTTPS suite with a local ACME server (`tests/e2e-https/`), an OIDC suite in which Playwright signs in through a real Authentik in Chromium and Firefox (`tests/e2e-oidc/`, every secret generated for the run), a headless-image contract check (`tests/image-contract.sh`), the check that every published port lies on every address of the host unless `BIND_ADDRESS` names one (`tests/compose-contract.sh`), the check of the configuration rendered from the environment (`tests/config-contract.sh`) and the check of the feature register ([FEATURES.md](FEATURES.md), [TESTS.md](TESTS.md)); fixed defects stand in [BUGS.md](BUGS.md). The image is built and published for `linux/amd64` and `linux/arm64` by the reusable workflow of [mwaeckerlin/scratch](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub). Run everything with:
 
 ```bash
 npm test
 ```
+
+The building blocks, the runs and the deployment are described in [ARCHITECTURE.md](ARCHITECTURE.md).

@@ -9,7 +9,8 @@
        instantiation time -- something nginx cannot do on its own.
     2. Generate the per-virtual-host server blocks from the forward / redirect
        rules, taken from the environment variables FORWARD and REDIRECT and/or
-       from the file /config/reverse-proxy.conf. Wire per-domain basic-auth.
+       from the file /config/reverse-proxy.conf. Wire per-domain basic-auth
+       and the OIDC forward-auth through an oauth2-proxy.
     3. Start nginx and keep it running.
     4. Watch the certificates in /etc/letsencrypt/live and the configuration in
        /config; on any change, regenerate and reload nginx gracefully.
@@ -33,6 +34,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -40,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -79,12 +82,16 @@ static vector<string> tokens(const string &s) {
 }
 
 // ------------------------------------------------------------- settings ---
-// Values rendered into the template as ${NAME}. The first three belong to the
-// template of mwaeckerlin/nginx, whose environment the final stage does not
-// inherit. An invalid value is replaced by the default with a warning, so it can
-// neither break the configuration nor inject a directive.
+// Values rendered into the template as ${NAME}, OIDC_AUTH_COOKIE_NAME among them
+// (conf.d/oidc.conf), and OIDC_AUTH_STRIP_HEADERS, which run-nginx reads itself. The first four belong to the template of
+// mwaeckerlin/nginx, whose environment the final stage does not inherit. An
+// invalid value is replaced by the default with a warning, so it can neither
+// break the configuration nor inject a directive.
 
-enum class Kind { Number, Size, Time, Buffers };
+// Header: the characters mwaeckerlin/nginx allows for X_ROBOTS_TAG in envwrap,
+// and the empty value, for which nginx sends no header. Name: a cookie name of
+// letters, digits, `_` and `-`, which stands in a regular expression as it is.
+enum class Kind { Number, Size, Time, Buffers, Header, Switch, Name };
 
 struct Setting {
   const char *name;
@@ -96,6 +103,7 @@ static const Setting SETTINGS[] = {
     {"WORKER_CONNECTIONS", "1024", Kind::Number},
     {"KEEPALIVE_TIMEOUT", "65", Kind::Time},
     {"CLIENT_MAX_BODY_SIZE", "0", Kind::Size},
+    {"X_ROBOTS_TAG", "noindex, nofollow", Kind::Header},
     {"CLIENT_BODY_BUFFER_SIZE", "128k", Kind::Size},
     {"PROXY_BUFFERS", "32 4k", Kind::Buffers},
     {"PROXY_CONNECT_TIMEOUT", "1200", Kind::Time},
@@ -103,6 +111,8 @@ static const Setting SETTINGS[] = {
     {"PROXY_SEND_TIMEOUT", "1200", Kind::Time},
     {"SEND_TIMEOUT", "1200", Kind::Time},
     {"HSTS_MAX_AGE", "31536000", Kind::Number},
+    {"OIDC_AUTH_STRIP_HEADERS", "on", Kind::Switch},
+    {"OIDC_AUTH_COOKIE_NAME", "_oauth2_proxy", Kind::Name},
 };
 
 // Length of the leading run of digits.
@@ -138,6 +148,14 @@ static bool validValue(const string &s, Kind kind) {
   }
   case Kind::Buffers:
     return n > 0 && n + 1 < s.size() && s[n] == ' ' && validSize(s.substr(n + 1));
+  case Kind::Header:
+    return s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                               "0123456789 ,:._+/-") == string::npos;
+  case Kind::Switch:
+    return s == "on" || s == "off";
+  case Kind::Name:
+    return s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                               "0123456789_-") == string::npos;
   }
   return false;
 }
@@ -145,7 +163,7 @@ static bool validValue(const string &s, Kind kind) {
 static void applySettings() {
   for (const auto &setting : SETTINGS) {
     const char *value = getenv(setting.name);
-    if (value && *value && validValue(value, setting.kind))
+    if (value && (*value || setting.kind == Kind::Header) && validValue(value, setting.kind))
       continue;
     if (value && *value)
       cerr << "**** WARNING: ignoring invalid " << setting.name << "=" << value
@@ -333,6 +351,137 @@ static string basicAuth(const string &fromurl, const string &frombase) {
   return "";
 }
 
+// readOidcFromEnvironment() fills these from OIDC_AUTH, keyed like BASIC_AUTH by
+// host and base.
+struct OidcEntry {
+  string scheme;  // http:// or https://
+  string address; // host:port of the oauth2-proxy
+  string groups;  // comma separated, empty for every authenticated user
+  bool off;       // `<host>/<base> off` exempts the base path from its host's entry
+};
+static unordered_map<string, OidcEntry> g_oidc;        // "host" or "host/base"
+static unordered_map<string, string> g_oidcHostProxy;  // host -> scheme+address
+static vector<string> g_oidcUsed;                      // keys a FORWARD rule reached
+
+static bool oidcActive() {
+  for (const auto &entry : g_oidc)
+    if (!entry.second.off)
+      return true;
+  return false;
+}
+
+// The entry of this location: the one of the base path wins over the one of the
+// host, as for basic authentication; an `off` entry exempts the base path. A
+// location that basic authentication protects already is refused for OIDC with
+// a warning, so the two never ask the same visitor twice and the basic
+// authentication stays.
+static const OidcEntry *oidcFor(const string &fromurl, const string &frombase,
+                                bool basicAuthProtected) {
+  auto found = frombase.empty() ? g_oidc.end() : g_oidc.find(fromurl + frombase);
+  if (found == g_oidc.end())
+    found = g_oidc.find(fromurl);
+  if (found == g_oidc.end())
+    return nullptr;
+  g_oidcUsed.push_back(found->first);
+  if (found->second.off)
+    return &found->second;
+  if (basicAuthProtected) {
+    cerr << "**** WARNING: ignoring OIDC_AUTH for " << fromurl << frombase
+         << ": basic authentication protects it already, remove one of the two"
+         << endl;
+    return nullptr;
+  }
+  return &found->second;
+}
+
+// Without a valid OIDC_AUTH entry the configuration stays as it was before OIDC
+// existed. OIDC_AUTH_STRIP_HEADERS=off passes the client's user headers only on
+// hosts without an entry; an exempted path and every location of a host with
+// an entry always remove them.
+static bool stripAuthHeaders() {
+  return oidcActive() && env("OIDC_AUTH_STRIP_HEADERS") != "off";
+}
+
+// The location asks the oauth2-proxy of its host through /oauth2/auth and sends
+// the user it answers with to the backend; a client's own copies of these
+// headers never pass. Without a session the visitor goes to /oauth2/start and
+// from there to the identity provider. error_page in a location replaces the
+// pages of the server, so the maintenance pages are repeated here; an
+// unreachable oauth2-proxy makes auth_request answer 500, which gets the
+// maintenance page as well.
+// Headers by which a backend could take the user from the request. The proxy
+// removes every client copy; a protected location sets the first three from
+// the answer of the oauth2-proxy.
+static const char *USER_HEADERS[] = {
+    "X-Auth-Request-User",       "X-Auth-Request-Email",
+    "X-Auth-Request-Groups",     "X-Auth-Request-Preferred-Username",
+    "X-Auth-Request-Access-Token", "X-Auth-Request-Redirect",
+    "X-Forwarded-User",          "X-Forwarded-Email",
+    "X-Forwarded-Groups",        "X-Forwarded-Preferred-Username",
+    "X-Forwarded-Access-Token",  "Remote-User"};
+
+static string userHeaders(bool fromOauth2Proxy) {
+  static const char *values[] = {"$oidc_user", "$oidc_email", "$oidc_groups"};
+  string out;
+  for (size_t i = 0; i < size(USER_HEADERS); ++i)
+    out += string("    proxy_set_header ") + USER_HEADERS[i] + " " +
+           (fromOauth2Proxy && i < size(values) ? values[i] : "\"\"") + ";\n";
+  return out;
+}
+
+// The session cookies of the oauth2-proxy are valid on every host it serves, so
+// no backend of an OIDC host gets them; $oidc_backend_cookie is the Cookie
+// header without them (conf.d/oidc.conf).
+static const char *BACKEND_COOKIE = "    proxy_set_header Cookie $oidc_backend_cookie;\n";
+
+static string oidcProtection(const OidcEntry &oidc) {
+  return "    auth_request /oauth2/auth;\n"
+         "    set $oidc_auth_args \"" +
+         (oidc.groups.empty() ? string() : "allowed_groups=" + oidc.groups) +
+         "\";\n"
+         "    error_page 401 = /oauth2/start;\n"
+         "    error_page 403 /403.html;\n"
+         "    error_page 500 =502 /502.html;\n"
+         "    error_page 502 /502.html;\n"
+         "    error_page 504 /504.html;\n"
+         "    error_page 404 /404.html;\n"
+         "    auth_request_set $oidc_user $upstream_http_x_auth_request_user;\n"
+         "    auth_request_set $oidc_email $upstream_http_x_auth_request_email;\n"
+         "    auth_request_set $oidc_groups $upstream_http_x_auth_request_groups;\n"
+         "    auth_request_set $oidc_cookie $upstream_http_set_cookie;\n"
+         "    add_header Set-Cookie $oidc_cookie;\n" +
+         userHeaders(true) + BACKEND_COOKIE;
+}
+
+// Sign-in, callback and sign-out below /oauth2/ go to the oauth2-proxy of the
+// host; /oauth2/auth answers the check of every protected location.
+static string oauth2Locations(const string &proxy) {
+  const auto sep = proxy.find("://") + 3;
+  const string scheme = proxy.substr(0, sep), address = proxy.substr(sep);
+  // the oauth2-proxy builds the callback URL from these, port included
+  const string common = "    resolver 127.0.0.11:53 valid=30s;\n"
+                        "    set $oauth2_proxy " + address + ";\n"
+                        "    proxy_set_header Host $http_host;\n"
+                        "    proxy_set_header X-Real-IP $remote_addr;\n"
+                        "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+                        "    proxy_set_header X-Forwarded-Proto $scheme;\n"
+                        "    proxy_set_header X-Forwarded-Host $http_host;\n";
+  return "  location /oauth2/ {\n" + common +
+         "    proxy_set_header X-Auth-Request-Redirect $oidc_redirect;\n"
+         // the callback sets the session cookies, more than the default 4k
+         "    proxy_buffer_size 16k;\n"
+         "    proxy_buffers 4 16k;\n"
+         "    proxy_pass " + scheme + "$oauth2_proxy;\n"
+         "  }\n"
+         "  location = /oauth2/auth {\n"
+         "    internal;\n" + common +
+         "    proxy_set_header X-Forwarded-Uri $request_uri;\n"
+         "    proxy_set_header Content-Length \"\";\n"
+         "    proxy_pass_request_body off;\n"
+         "    proxy_pass " + scheme + "$oauth2_proxy/oauth2/auth?$oidc_auth_args;\n"
+         "  }\n";
+}
+
 // True if PROXY_REDIRECT_OFF (whitespace separated list) contains this host+base.
 static bool redirectOff(const string &key) {
   for (const auto &t : tokens(env("PROXY_REDIRECT_OFF")))
@@ -343,7 +492,8 @@ static bool redirectOff(const string &key) {
 
 // Port of nginx-configure.sh forward(): proxy <source> to <target>.
 static string forwardLocation(const string &fromurl, const string &frombase,
-                              const string &source, const string &target) {
+                              const string &target, const string &basic,
+                              const OidcEntry *oidc, bool oidcHost) {
   string toscheme = "http://";
   string tgt = target;
   if (tgt.rfind("http://", 0) == 0 || tgt.rfind("https://", 0) == 0) {
@@ -364,8 +514,13 @@ static string forwardLocation(const string &fromurl, const string &frombase,
   string fromport = ":$port"; // source port defaults to the listen port
 
   ostringstream o;
-  o << "  location " << frombase << "/ {\n";
-  o << basicAuth(fromurl, frombase);
+  o << basic;
+  if (oidc && !oidc->off)
+    o << oidcProtection(*oidc);
+  else if (oidc || oidcHost || stripAuthHeaders())
+    o << userHeaders(false);
+  if ((!oidc || oidc->off) && oidcActive())
+    o << BACKEND_COOKIE;
   o << "    include proxy.conf;\n";
   o << "    resolver 127.0.0.11:53 valid=30s;\n";
   o << "    set $tourl " << tourl << ";\n";
@@ -381,8 +536,16 @@ static string forwardLocation(const string &fromurl, const string &frombase,
   else
     o << "    proxy_redirect " << toscheme << "$tourl" << toport << tobase
       << "/ $scheme://" << fromurl << fromport << frombase << "/;\n";
-  o << "  }\n";
-  return o.str();
+  // Without a location for the base path itself, nginx answers /<base> with a
+  // 301 to /<base>/, and a client that posts, such as Alertmanager or Grafana,
+  // does not follow it. The exact location serves /<base> with the same
+  // directives, so it gets the same backend, protection and header removal;
+  // /<base>x still takes another location.
+  const string body = o.str();
+  string locations;
+  if (!frombase.empty())
+    locations = "  location = " + frombase + " {\n" + body + "  }\n";
+  return locations + "  location " + frombase + "/ {\n" + body + "  }\n";
 }
 
 // Port of nginx-configure.sh redirect(): permanently redirect <source> to <target>.
@@ -413,6 +576,29 @@ static void splitSource(const string &source, string &fromurl, string &frombase)
     fromurl = fromurl.substr(0, c);
 }
 
+// nginx picks the location from the normalised path, the backend gets the path
+// as the client sent it; a dot segment, plain or percent encoded, between `/`
+// or `\` (which URL parsers read as `/`) and ended by `;` too (servlet
+// containers drop path parameters), would let `/session/../alert/` match one
+// location's rule and reach another path of the backend, so such a request is
+// refused before any location is chosen. \x5c is the backslash, because nginx
+// unescapes a doubled one inside a quoted string.
+// The error pages of mwaeckerlin/nginx exist in a few languages; a browser
+// whose language has none gets the English page.
+static const char *SERVER_COMMON = "  if ($request_uri ~* \"^[^?]*(/|\\x5c|%2f|%5c)(\\.|%2e){1,2}(/|\\x5c|%2f|%5c|;|%3b|\\?|$)\") {\n"
+                                 "    return 400;\n"
+                                 "  }\n"
+                                 "  error_page 502 /502.html;\n"
+                                 "  error_page 504 /504.html;\n"
+                                 "  error_page 404 /404.html;\n"
+                                 "  location ~ ^/(502|504|404|403)\\.html$ {\n"
+                                 "    root /etc/nginx/error;\n"
+                                 "    try_files /$lang$uri /en$uri =404;\n"
+                                 "  }\n"
+                                 "  location ~ ^/(502|504|404)\\.jpg$ {\n"
+                                 "    root /etc/nginx/error;\n"
+                                 "  }\n";
+
 static string writeHTTP(const string &server, const string &content) {
   ostringstream o;
   o << "server { # redirect www to non-www\n"
@@ -430,16 +616,7 @@ static string writeHTTP(const string &server, const string &content) {
        "  listen 8080;\n"
        "  server_name " << server << ";\n"
        "  set $port 8080;\n"
-       "  error_page 502 /502.html;\n"
-       "  error_page 504 /504.html;\n"
-       "  error_page 404 /404.html;\n"
-       "  location ~ ^/(502|504|404)\\.html$ {\n"
-       "    root /etc/nginx/error/$lang;\n"
-       "  }\n"
-       "  location ~ ^/(502|504|404)\\.jpg$ {\n"
-       "    root /etc/nginx/error;\n"
-       "  }\n"
-    << content
+    << SERVER_COMMON << content
     << "  location /.well-known/acme-challenge/ {\n"
        "      alias /acme/.well-known/acme-challenge/;\n"
        "  }\n"
@@ -474,16 +651,7 @@ static string writeHTTPS(const string &server, const string &content) {
        "  add_header Strict-Transport-Security max-age=" << env("HSTS_MAX_AGE") << " always;\n"
        "  ssl_certificate " << live << "/fullchain.pem;\n"
        "  ssl_certificate_key " << live << "/privkey.pem;\n"
-       "  error_page 502 /502.html;\n"
-       "  error_page 504 /504.html;\n"
-       "  error_page 404 /404.html;\n"
-       "  location ~ ^/(502|504|404)\\.html$ {\n"
-       "    root /etc/nginx/error/$lang;\n"
-       "  }\n"
-       "  location ~ ^/(502|504|404)\\.jpg$ {\n"
-       "    root /etc/nginx/error;\n"
-       "  }\n"
-    << content
+    << SERVER_COMMON << content
     << "  location /.well-known/acme-challenge/ {\n"
        "      alias /acme/.well-known/acme-challenge/;\n"
        "  }\n"
@@ -535,6 +703,66 @@ static void writeBasicAuthFromEnvironment() {
   }
 }
 
+// `host:port` with a port from 1 to 65535.
+static bool hostAndPort(const string &address) {
+  const auto colon = address.find(':');
+  if (colon == 0 || colon == string::npos || address.find('/') != string::npos)
+    return false;
+  const string port = address.substr(colon + 1);
+  return digits(port) == port.size() && port.size() <= 5 && stoul("0" + port) >= 1 &&
+         stoul("0" + port) <= 65535;
+}
+
+// OIDC_AUTH: `<host>[/<base>] [http[s]://]<oauth2-proxy host:port> [<group>[,<group>...]]`,
+// or `<host>/<base> off`. All entries of one host name the same oauth2-proxy,
+// because /oauth2/ of the host and its session cookie belong to exactly one.
+static void readOidcFromEnvironment() {
+  g_oidc.clear();
+  g_oidcHostProxy.clear();
+  istringstream lines(env("OIDC_AUTH"));
+  string line;
+  while (getline(lines, line)) {
+    auto t = tokens(line.substr(0, line.find('#')));
+    if (t.empty())
+      continue;
+    if (t.size() == 2 && t[1] == "off") {
+      string fromurl, frombase;
+      splitSource(t[0], fromurl, frombase);
+      if (!safeToken(t[0]) || t[0].find("..") != string::npos || frombase.empty()) {
+        cerr << "**** WARNING: ignoring invalid OIDC_AUTH entry for " << t[0]
+             << ": off exempts a base path, <host>/<base> off" << endl;
+        continue;
+      }
+      g_oidc[fromurl + frombase] = OidcEntry{"", "", "", true};
+      continue;
+    }
+    OidcEntry entry{"http://", t.size() > 1 ? t[1] : "", t.size() > 2 ? t[2] : "", false};
+    for (const char *scheme : {"http://", "https://"})
+      if (entry.address.rfind(scheme, 0) == 0) {
+        entry.scheme = scheme;
+        entry.address = entry.address.substr(strlen(scheme));
+      }
+    if (t.size() < 2 || t.size() > 3 || !safeToken(t[0]) ||
+        t[0].find("..") != string::npos || !safeToken(entry.address) ||
+        !hostAndPort(entry.address) ||
+        entry.groups.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                       "0123456789._:,-") != string::npos) {
+      cerr << "**** WARNING: ignoring invalid OIDC_AUTH entry for " << t[0] << endl;
+      continue;
+    }
+    string fromurl, frombase;
+    splitSource(t[0], fromurl, frombase);
+    const string proxy = entry.scheme + entry.address;
+    const auto [known, added] = g_oidcHostProxy.emplace(fromurl, proxy);
+    if (!added && known->second != proxy) {
+      cerr << "**** WARNING: ignoring OIDC_AUTH entry for " << t[0] << ": host " << fromurl
+           << " already uses the oauth2-proxy " << known->second << endl;
+      continue;
+    }
+    g_oidc[fromurl + frombase] = entry;
+  }
+}
+
 static void generateServers() {
   fs::create_directories(SERVER_DIR);
   // Remove the server blocks generated last time (e.g. for a domain that has
@@ -545,19 +773,38 @@ static void generateServers() {
 
   vector<string> order;                    // server names in first-seen order
   unordered_map<string, string> content;   // server name -> accumulated content
+  unordered_map<string, bool> oidcUsed;    // server name -> a location uses OIDC
+  g_oidcUsed.clear();
 
   for (const auto &rule : collectRules()) {
     string fromurl, frombase;
     splitSource(rule.source, fromurl, frombase);
+    const bool oidcHost = g_oidcHostProxy.count(fromurl) > 0;
+    if (oidcHost && (frombase == "/oauth2" || frombase.rfind("/oauth2/", 0) == 0)) {
+      cerr << "**** WARNING: ignoring " << (rule.forward ? "FORWARD" : "REDIRECT")
+           << " rule for " << fromurl << frombase
+           << ": /oauth2/ of a host with OIDC_AUTH belongs to its oauth2-proxy" << endl;
+      continue;
+    }
     if (content.find(fromurl) == content.end())
       order.push_back(fromurl);
-    if (rule.forward)
-      content[fromurl] += forwardLocation(fromurl, frombase, rule.source, rule.target);
-    else
+    if (rule.forward) {
+      const string basic = basicAuth(fromurl, frombase);
+      const OidcEntry *oidc = oidcFor(fromurl, frombase, !basic.empty());
+      if (oidc && !oidc->off)
+        oidcUsed[fromurl] = true;
+      content[fromurl] += forwardLocation(fromurl, frombase, rule.target, basic, oidc, oidcHost);
+    } else
       content[fromurl] += redirectRewrite(rule.source, rule.target);
   }
+  for (const auto &entry : g_oidc)
+    if (find(g_oidcUsed.begin(), g_oidcUsed.end(), entry.first) == g_oidcUsed.end())
+      cerr << "**** WARNING: OIDC_AUTH entry for " << entry.first
+           << " matches no FORWARD rule and protects nothing" << endl;
 
   for (const auto &server : order) {
+    if (oidcUsed[server])
+      content[server] += oauth2Locations(g_oidcHostProxy[server]);
     const string name = server + ".conf";
     ofstream out(fs::path(SERVER_DIR) / name, ios::binary);
     if (sslEnabled() && hasCertificate(server))
@@ -604,6 +851,7 @@ static void rebuild() {
   applySettings();
   renderTemplate();
   writeBasicAuthFromEnvironment();
+  readOidcFromEnvironment();
   ensureDhparam();
   generateServers();
 }

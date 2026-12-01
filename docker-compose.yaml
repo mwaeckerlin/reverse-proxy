@@ -6,7 +6,8 @@ services:
     build:
       context: .
     ports:
-      - 8080:8080
+      # every address of the host, IPv4 and IPv6, unless BIND_ADDRESS names one
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}8080:8080"
     environment:
       # Small DH parameters only to speed up this HTTP-only demo stack (no TLS
       # is terminated here); the production default is 4096.
