@@ -584,7 +584,9 @@ static void splitSource(const string &source, string &fromurl, string &frombase)
 // refused before any location is chosen. \x5c is the backslash, because nginx
 // unescapes a doubled one inside a quoted string.
 // The error pages of mwaeckerlin/nginx exist in a few languages; a browser
-// whose language has none gets the English page.
+// whose language has none gets the English page. They are UTF-8, and the
+// Content-Type says so for clients that read no meta tag, such as curl or a
+// monitoring check; the answers of the backends keep their own Content-Type.
 static const char *SERVER_COMMON = "  if ($request_uri ~* \"^[^?]*(/|\\x5c|%2f|%5c)(\\.|%2e){1,2}(/|\\x5c|%2f|%5c|;|%3b|\\?|$)\") {\n"
                                  "    return 400;\n"
                                  "  }\n"
@@ -593,6 +595,7 @@ static const char *SERVER_COMMON = "  if ($request_uri ~* \"^[^?]*(/|\\x5c|%2f|%
                                  "  error_page 404 /404.html;\n"
                                  "  location ~ ^/(502|504|404|403)\\.html$ {\n"
                                  "    root /etc/nginx/error;\n"
+                                 "    charset utf-8;\n"
                                  "    try_files /$lang$uri /en$uri =404;\n"
                                  "  }\n"
                                  "  location ~ ^/(502|504|404)\\.jpg$ {\n"

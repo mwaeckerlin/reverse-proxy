@@ -1,5 +1,10 @@
 # Changelog
 
+- 2026-12-01 **2.0.11**
+    - The maintenance, not found and no-access pages of a configured host are sent as `text/html; charset=utf-8`; curl, scripts and monitoring checks, which read no meta tag, showed «Dienst nicht verfÃ¼gbar» before
+    - A push never cancels a pipeline that a person started by hand
+    - Includes letsencrypt 2.0.5
+
 - 2026-12-01 **2.0.10**
     - The end to end test reads the German maintenance page as UTF-8, as its meta tag declares; it read «verfügbar» as ISO-8859-1 and failed in the pipeline
 

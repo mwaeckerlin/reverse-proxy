@@ -20,6 +20,7 @@ pytest runs against the real compose stack of `tests/e2e/`.
 - **F8** `test_invalid_config.py` › test_valid_rule_after_invalid_is_served, test_invalid_forward_creates_no_route, test_other_hosts_unaffected_by_invalid_rules — invalid rules are dropped, the rest works.
 - **F9** `test_maintenance.py` › test_unreachable_backend_returns_maintenance_502, test_unknown_host_is_not_forwarded — maintenance and not found pages.
 - **F9** `test_maintenance.py` › test_maintenance_page_for_a_language_without_its_own_page — a browser asking for French gets the English maintenance page with 502, one asking for German the German page (regression: every language without its own page got 404 in place of the maintenance page).
+- **F9** `test_maintenance.py` › test_maintenance_page_names_its_charset — the German and the English maintenance page arrive with `Content-Type: text/html; charset=utf-8`, and requests, which reads no meta tag, decodes «Dienst nicht verfügbar» correctly (regression: the header named no charset, and such clients showed «verfÃ¼gbar»).
 - **F10** `test_basic_auth.py` › test_no_credentials_is_unauthorized, test_wrong_credentials_is_unauthorized, test_correct_credentials_pass_through — the protection works.
 - **F10** `test_basic_auth.py` › test_default_realm_is_the_host, test_realm_from_environment — the realm is the host, or `BASIC_AUTH_REALM`.
 - **F10** `test_basic_auth.py` › test_hostile_realm_keeps_the_protection — a realm that closes the quote is ignored and the host stays protected (regression: `x"; auth_basic off; #` switched the protection off).
