@@ -17,7 +17,9 @@ def test_maintenance_page_for_a_language_without_its_own_page():
     assert "<h1>Service unavailable</h1>" in r.text
     german = get("doesnotrun", "/", headers={"Accept-Language": "de-CH,de;q=0.9"})
     assert german.status_code == 502
-    assert "<h1>Dienst nicht verfügbar</h1>" in german.text
+    # the page declares UTF-8 in its meta tag, the Content-Type header names no
+    # charset, and requests would read the body as ISO-8859-1
+    assert "<h1>Dienst nicht verfügbar</h1>" in german.content.decode("utf-8")
 
 
 def test_unknown_host_is_not_forwarded():

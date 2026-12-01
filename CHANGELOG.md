@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **2.0.10**
+    - The end to end test reads the German maintenance page as UTF-8, as its meta tag declares; it read «verfügbar» as ISO-8859-1 and failed in the pipeline
+
 - 2026-12-01 **2.0.9**
     - A push cancels the running pipeline of an earlier commit of the same branch
 
