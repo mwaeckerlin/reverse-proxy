@@ -55,7 +55,8 @@ services:
         RUN mkdir -p /etc/letsencrypt /acme && chown somebody:somebody /etc/letsencrypt /acme
         USER somebody
     user: "100:1000"
-    command: ["/bin/sh", "-c", "test -w /etc/letsencrypt && test -w /acme"]
+    # the proxy watches live, which the images used to bring along
+    command: ["/bin/sh", "-c", "mkdir -p /etc/letsencrypt/live && test -w /etc/letsencrypt && test -w /acme"]
     volumes:
       - certificates:/etc/letsencrypt
       - acme:/acme
@@ -82,8 +83,19 @@ services:
       LEGO_CA_CERTIFICATES: "/test-files/pebble.minica.pem"
     volumes:
       - test-files:/test-files:ro
-      - certificates:/etc/letsencrypt
-      - acme:/acme
+      # no copy from the image: only fix-permission fills the empty volume, so
+      # the volume keeps its owner "somebody" whatever order the containers
+      # are created in
+      - type: volume
+        source: certificates
+        target: /etc/letsencrypt
+        volume:
+          nocopy: true
+      - type: volume
+        source: acme
+        target: /acme
+        volume:
+          nocopy: true
 
   reverse-proxy:
     labels: *labels
@@ -109,8 +121,19 @@ services:
           - secure.example.com
     volumes:
       - test-files:/test-files:ro
-      - certificates:/etc/letsencrypt
-      - acme:/acme
+      # no copy from the image: only fix-permission fills the empty volume, so
+      # the volume keeps its owner "somebody" whatever order the containers
+      # are created in
+      - type: volume
+        source: certificates
+        target: /etc/letsencrypt
+        volume:
+          nocopy: true
+      - type: volume
+        source: acme
+        target: /acme
+        volume:
+          nocopy: true
 
   # The same proxy with its own HSTS lifetime, on the second certificate.
   reverse-proxy-hsts:
@@ -138,8 +161,19 @@ services:
           - hsts.example.com
     volumes:
       - test-files:/test-files:ro
-      - certificates:/etc/letsencrypt
-      - acme:/acme
+      # no copy from the image: only fix-permission fills the empty volume, so
+      # the volume keeps its owner "somebody" whatever order the containers
+      # are created in
+      - type: volume
+        source: certificates
+        target: /etc/letsencrypt
+        volume:
+          nocopy: true
+      - type: volume
+        source: acme
+        target: /acme
+        volume:
+          nocopy: true
 
   backend:
     labels: *labels

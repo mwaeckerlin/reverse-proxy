@@ -30,7 +30,11 @@ echo "==> Building test stack..."
 "${COMPOSE[@]}" build --quiet || exit 1
 
 echo "==> Starting Pebble, letsencrypt, proxy and backend..."
-"${COMPOSE[@]}" up -d --remove-orphans || exit 1
+if ! "${COMPOSE[@]}" up -d --remove-orphans; then
+    echo "==> The stack did not start; logs:"
+    "${COMPOSE[@]}" logs --tail 40 2>&1
+    exit 1
+fi
 
 echo "==> Running tests..."
 EXIT=0

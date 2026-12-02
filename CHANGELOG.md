@@ -1,3 +1,7 @@
+- 2026-12-02 **2.0.13**
+    - The HTTPS e2e stack keeps the owner `somebody` on the certificate and acme volumes: only the helper fills them, and the proxy and letsencrypt containers mount them without a copy from their images, which had replaced the owner with root and made the helper fail. The helper creates `live`, which the images used to bring along. A stack that does not start prints the logs of its services.
+    - The submodule `letsencrypt` is at 2.0.7.
+
 - 2026-12-01 **2.0.12**
     - `npm test` no longer builds the product image before its checks, which build their own private test image; the extra build resolved the parent images again and could build the whole image a second time in the pipeline
     - Publication diagrams show the run-specific architecture tags and explain that these staging tags remain in the registry. Runtime tags keep their existing names.
