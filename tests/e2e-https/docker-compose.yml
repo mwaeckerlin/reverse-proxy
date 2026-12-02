@@ -3,13 +3,18 @@
 # proxy watches /etc/letsencrypt/live, and once the certificate appears it
 # reloads and switches the domain from HTTP to HTTPS.
 
-# Explicit project name so this stack never collides with other e2e stacks that
-# also live in a directory called "e2e" (compose's default project name).
-name: reverse-proxy-https-e2e
+# the machine queue attributes the containers, volumes and networks to the run
+# that started them, and the runner removes only a stack whose resources carry
+# its owner; the project name and the image tags come from the runner
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  reverse-proxy.e2e-owner: ${E2E_OWNER:?run the stack through the runner of tests/}
 
 services:
 
   pebble:
+    labels: *labels
+    user: "10001:10001"
     image: ghcr.io/letsencrypt/pebble:latest
     command: ["-config", "/test/config/pebble-config.json"]
     environment:
@@ -20,6 +25,7 @@ services:
   # container has at the mount point, here the files of this directory copied
   # into the image, so no host directory is mounted.
   test-files:
+    labels: *labels
     build:
       context: .
       additional_contexts:
@@ -35,16 +41,28 @@ services:
       - app:/files/app
 
   # Named volumes start out owned by root; letsencrypt and the proxy both run as
-  # "somebody", so make the shared paths writable/readable for that user first.
+  # "somebody". An empty volume takes the content and the owner of its first
+  # container's mount point, so this helper image holds both paths owned by
+  # "somebody" and the volumes start out with that owner; the helper itself runs
+  # as "somebody" and ends with an error where it cannot write to them.
   fix-permission:
-    image: mwaeckerlin/very-base
-    command: ["/bin/sh", "-c", "chown -R somebody:somebody /etc/letsencrypt /acme"]
+    labels: *labels
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM mwaeckerlin/very-base
+        USER root
+        RUN mkdir -p /etc/letsencrypt /acme && chown somebody:somebody /etc/letsencrypt /acme
+        USER somebody
+    user: "100:1000"
+    command: ["/bin/sh", "-c", "test -w /etc/letsencrypt && test -w /acme"]
     volumes:
       - certificates:/etc/letsencrypt
       - acme:/acme
 
   letsencrypt:
-    image: mwaeckerlin/letsencrypt
+    labels: *labels
+    image: ${E2E_LETSENCRYPT_IMAGE:?run the stack through tests/run-https-e2e.sh}
     build:
       context: ../../letsencrypt
     restart: on-failure
@@ -68,7 +86,8 @@ services:
       - acme:/acme
 
   reverse-proxy:
-    image: mwaeckerlin/reverse-proxy
+    labels: *labels
+    image: ${E2E_IMAGE:?run the stack through the runner of tests/}
     build:
       context: ../..
     depends_on:
@@ -95,7 +114,8 @@ services:
 
   # The same proxy with its own HSTS lifetime, on the second certificate.
   reverse-proxy-hsts:
-    image: mwaeckerlin/reverse-proxy
+    labels: *labels
+    image: ${E2E_IMAGE:?run the stack through the runner of tests/}
     # after reverse-proxy: both fill the empty certificates volume from the
     # image, and two at once fail on «mkdir …/live: file exists»
     depends_on:
@@ -122,6 +142,7 @@ services:
       - acme:/acme
 
   backend:
+    labels: *labels
     image: mwaeckerlin/nginx
     environment:
       ROOT: /app
@@ -136,9 +157,12 @@ services:
         condition: service_started
 
   php-fpm:
+    labels: *labels
+    user: "82:82"
     image: php:8-fpm-alpine
 
   test-runner:
+    labels: *labels
     build:
       context: .
     profiles:
@@ -156,6 +180,14 @@ services:
 
 volumes:
   certificates:
+    labels: *labels
   acme:
+    labels: *labels
   test-files:
+    labels: *labels
   app:
+    labels: *labels
+
+networks:
+  default:
+    labels: *labels

@@ -4,14 +4,18 @@
 # header (server_name), so the forward/redirect sources below are the Host
 # values the tests send.
 
-# Explicit project name so this stack never collides with other e2e stacks that
-# also live in a directory called "e2e" (compose's default project name).
-name: reverse-proxy-e2e
+# the machine queue attributes the containers, volumes and networks to the run
+# that started them, and the runner removes only a stack whose resources carry
+# its owner; the project name and the image tags come from the runner
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  reverse-proxy.e2e-owner: ${E2E_OWNER:?run the stack through the runner of tests/}
 
 # Backend web servers: identical mwaeckerlin/nginx serving a per-host marker
 # page. PHP_FPM_HOST points at the shared php-fpm so the default config loads
 # (php-fpm itself is never exercised -- the marker index.html is served for /).
 x-backend: &backend
+  labels: *labels
   image: mwaeckerlin/nginx
   environment:
     ROOT: /app
@@ -25,7 +29,8 @@ x-backend: &backend
 
 # Every proxy is the same image; only its configuration source differs.
 x-proxy: &proxy
-  image: mwaeckerlin/reverse-proxy
+  labels: *labels
+  image: ${E2E_IMAGE:?run the stack through the runner of tests/}
   depends_on:
     test-files:
       condition: service_completed_successfully
@@ -82,6 +87,7 @@ services:
   #     content its first container has at the mount point, here the files of
   #     this directory copied into the image, so no host directory is mounted
   test-files:
+    labels: *labels
     build:
       context: .
       dockerfile_inline: |
@@ -215,11 +221,15 @@ services:
       - app-test:/app:ro
 
   php-fpm:
+    labels: *labels
+    user: "82:82"
     image: php:8-fpm-alpine
 
   # Barebones backend that sends no security headers of its own: proves the
   # proxy adds them (the mwaeckerlin/nginx backends already send their own).
   plain:
+    labels: *labels
+    user: "65534:65534"
     image: python:3.12-slim
     command: ["python", "-m", "http.server", "8080"]
     working_dir: /srv
@@ -227,6 +237,8 @@ services:
   # Backend that answers every request with a redirect to its own internal
   # address, the way an application behind a proxy often does.
   redirector:
+    labels: *labels
+    user: "65534:65534"
     image: python:3.12-slim
     command:
       - python
@@ -243,6 +255,8 @@ services:
   # Backend that answers after three seconds, longer than the read timeout of
   # revproxy-limits and shorter than the default.
   slow:
+    labels: *labels
+    user: "65534:65534"
     image: python:3.12-slim
     command:
       - python
@@ -262,11 +276,14 @@ services:
   # Just a dummy, not a web server: nothing listens, so the proxy answers with
   # its 502 maintenance page.
   doesnotrun:
+    labels: *labels
+    user: "65534:65534"
     image: mwaeckerlin/very-base
     command: ["sleep", "infinity"]
 
   # --- test-runner (started explicitly via `compose run`, not by `up`) ----
   test-runner:
+    labels: *labels
     build:
       context: .
     profiles:
@@ -295,14 +312,32 @@ services:
       - reloadcfg:/reload-config
     command: ["pytest", "-v", "--tb=short"]
 
+# every volume and the default network carry the owner label; reloadcfg is
+# written by the test runner and read by the proxy, so it is a tmpfs everybody
+# may write, and no root helper prepares it
 volumes:
   reloadcfg:
+    labels: *labels
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: mode=1777
   file-config:
+    labels: *labels
   mixed-config:
+    labels: *labels
   basic-auth:
+    labels: *labels
   app-localserver:
+    labels: *labels
   app-demo:
+    labels: *labels
   app-test:
+    labels: *labels
+
+networks:
+  default:
+    labels: *labels
 
 configs:
   basic-auth-file:

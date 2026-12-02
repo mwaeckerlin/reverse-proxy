@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/reverse-proxy",
-  "version": "2.0.11",
+  "version": "2.0.12",
   "scripts": {
     "build": "docker compose build",
     "build:doc": "plantuml -tsvg ARCHITECTURE.md",
@@ -9,11 +9,14 @@
     "start:dev": "docker compose up --build --force-recreate --remove-orphans",
     "stop": "docker compose down",
     "deploy": "docker compose push reverse-proxy",
-    "test": "npm run test:docs && npm run test:compose && npm run test:image && npm run test:config && npm run test:e2e && npm run test:e2e:https && npm run test:e2e:oidc",
+    "test": "npm run test:docs && npm run test:pipeline && npm run test:compose && npm run test:image && npm run test:config && npm run test:ownership && npm run test:unprivileged && npm run test:e2e && npm run test:e2e:https && npm run test:e2e:oidc",
     "test:docs": "bash tests/docs-contract.sh",
+    "test:pipeline": "bash tests/pipeline-contract.sh",
     "test:compose": "bash tests/compose-contract.sh",
-    "test:image": "npm run build && bash tests/image-contract.sh mwaeckerlin/reverse-proxy",
-    "test:config": "bash tests/config-contract.sh mwaeckerlin/reverse-proxy",
+    "test:image": "bash tests/image-check.sh image",
+    "test:config": "bash tests/image-check.sh config",
+    "test:ownership": "bash tests/stack-ownership.sh",
+    "test:unprivileged": "bash tests/unprivileged-contract.sh",
     "test:e2e": "bash tests/run-e2e.sh",
     "test:e2e:https": "bash tests/run-https-e2e.sh",
     "test:e2e:oidc": "bash tests/run-oidc-e2e.sh"

@@ -180,6 +180,8 @@ The image is built and published by the workflow of the family and runs as one c
 
 A push to `master`, a manual start and the hourly check start `.github/workflows/docker.yml`, which calls the reusable workflow `docker-image.yml` of `mwaeckerlin/scratch`. The workflow builds every image of the compose file on one runner of the [source hosting and CI](#source-hosting) per architecture, amd64 and arm64, runs `npm test` there, pushes the tested image under an architecture tag to the [container registry](#container-registry) and then joins the architectures under the tags `latest`, `YYYYMMDD`, `<version>` and `<version>-YYYYMMDD`, the version read from `package.json`. The hourly check builds only when a parent image or a download changed, or when the published image is a week old. The submodule `letsencrypt` is published by its own repository.
 
+Architecture tags include the GitHub run ID: `latest-run<run-id>-amd64` and `latest-run<run-id>-arm64`. Other image variants use the same pattern. These staging tags remain in the registry after publication; the published runtime tags keep their existing names.
+
 ![Build and publication](architecture-deployment.svg)
 
 <details>
@@ -201,9 +203,9 @@ package "Container registry" {
 }
 src --> wf : push to master,\nhourly check
 wf --> amd64 : build, npm test
-amd64 --> img : latest-amd64
+amd64 --> img : latest-run<run-id>-amd64
 wf --> arm64 : build, npm test
-arm64 --> img : latest-arm64
+arm64 --> img : latest-run<run-id>-arm64
 @enduml
 ```
 

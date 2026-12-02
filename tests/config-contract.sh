@@ -9,6 +9,13 @@
 
 set -uo pipefail
 
+# the labels of every container this contract starts: the run of the machine queue and the checkout
+OWNER="${E2E_OWNER:-$(printf '%s' "$(dirname "$(dirname "$(realpath "$0")")")" | sha256sum | cut -c1-8)}"
+# every container of this invocation carries a label of its own, so a container the daemon created whose answer never
+# arrived is found again by the label; the label of another invocation of this checkout is never swept
+INVOCATION="${OWNER}-$$-$(date +%s%N)"
+LABELS=(--label "claude.machine-run=${PACTA_LOCK_HOLDER_MACHINE:-}" --label "reverse-proxy.e2e-owner=${OWNER}" --label "reverse-proxy.invocation=${INVOCATION}")
+
 IMAGE="${1:?usage: tests/config-contract.sh IMAGE}"
 
 PASS=0
@@ -18,20 +25,91 @@ declare -a FAILED_NAMES
 _pass() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
 _fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); echo "  FAIL  $1: $2"; }
 
+# The containers run inside `$(...)`, so what they must report is kept in files:
+# LIVE holds one file per container that is not removed yet, named by its id, and
+# stays until the removal of that container has succeeded, and FAILURES holds a
+# line for every start, read or removal that failed. The last call, also after an
+# interrupt, removes what is left by id and what the daemon lists under the label
+# of this invocation, and turns a green run red when anything failed.
+WORK=$(mktemp -d)
+LIVE="${WORK}/live"
+FAILURES="${WORK}/failures"
+mkdir "${LIVE}"
+: > "${FAILURES}"
+finish() {
+    local status=$? id listed seen=" "
+    # the cleanup holds the lock: a second INT or TERM must not end it, so both are ignored until it is done
+    trap '' INT TERM
+    trap - EXIT
+    if ! listed=$(docker ps -a --quiet --no-trunc --filter "label=reverse-proxy.invocation=${INVOCATION}" --filter "label=reverse-proxy.e2e-owner=${OWNER}"); then
+        echo "the containers of this invocation could not be listed" >> "${FAILURES}"
+        listed=""
+    fi
+    for id in "${LIVE}"/* ${listed}; do
+        id="${id##*/}"
+        [[ -n "${id}" && "${id}" != '*' && "${seen}" != *" ${id} "* ]] || continue
+        seen+="${id} "
+        if docker rm -f "${id}" > /dev/null 2>&1; then
+            rm -f "${LIVE}/${id}"
+        else
+            echo "the container ${id} could not be removed" >> "${FAILURES}"
+        fi
+    done
+    if [[ -s "${FAILURES}" ]]; then
+        cat "${FAILURES}" >&2
+        [[ ${status} -eq 0 ]] && status=1
+    fi
+    rm -rf "${WORK}"
+    exit "${status}"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# the id that `docker run -d` printed last, left in CONTAINER_ID
+_created_id() {
+    local last="${1##*$'\n'}"
+    [[ "${last}" =~ ^[0-9a-f]{64}$ ]] && CONTAINER_ID="${last}" || CONTAINER_ID=""
+    [[ -n "${CONTAINER_ID}" ]]
+}
+
 # _effective [-e VAR=value ...]: the rendered configuration and the container log
+# The output counts only when `nginx -T` succeeded with the rendered configuration and the log of the container was
+# read; otherwise the failure goes into FAILURES and the output stays empty, so no case can pass on it.
 _effective() {
-    local container output=""
-    container=$(docker run -d --rm --pull=never -e DHPARAM=512 \
-        -e "FORWARD=example.org backend:8080" "$@" "${IMAGE}")
-    for attempt in $(seq 1 60); do
+    local container started output="" configured="" logs attempt
+    if ! started=$(docker run -d --pull=never "${LABELS[@]}" -e DHPARAM=512 \
+        -e "FORWARD=example.org backend:8080" "$@" "${IMAGE}" 2>&1) || ! _created_id "${started}"; then
+        echo "the container could not be started: ${started}" >> "${FAILURES}"
+        echo "the container could not be started: ${started}"
+        return 1
+    fi
+    container="${CONTAINER_ID}"
+    : > "${LIVE}/${container}"
+    for attempt in $(seq 1 "${CONFIG_ATTEMPTS:-60}"); do
         if output=$(docker exec "${container}" /usr/sbin/nginx -T 2>&1) \
             && grep -q 'proxy_read_timeout' <<< "${output}"; then
+            configured=yes
             break
         fi
-        sleep 1
+        sleep "${CONFIG_PAUSE:-1}"
     done
-    output+=$'\n'$(docker logs "${container}" 2>&1)
-    docker stop "${container}" > /dev/null 2>&1
+    if [[ -z "${configured}" ]]; then
+        echo "nginx -T of the container ${container} did not succeed with the rendered configuration in ${CONFIG_ATTEMPTS:-60} attempts: ${output}" >> "${FAILURES}"
+        output=""
+    fi
+    if logs=$(docker logs "${container}" 2>&1); then
+        [[ -n "${output}" ]] && output+=$'\n'"${logs}"
+    else
+        echo "the log of the container ${container} could not be read: ${logs}" >> "${FAILURES}"
+        output=""
+    fi
+    # the record of the container stays until its removal has succeeded
+    if docker rm -f "${container}" > /dev/null 2>&1; then
+        rm -f "${LIVE}/${container}"
+    else
+        echo "the container ${container} could not be removed" >> "${FAILURES}"
+    fi
     echo "${output}"
 }
 

@@ -4,9 +4,15 @@
 # network of this stack. tests/run-oidc-e2e.sh generates every secret below
 # before it starts the stack, so none is stored in the repository.
 
-name: reverse-proxy-e2e-oidc
+# the machine queue attributes the containers, volumes and networks to the run
+# that started them, and the runner removes only a stack whose resources carry
+# its owner; the project name and the image tags come from the runner
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  reverse-proxy.e2e-owner: ${E2E_OWNER:?run the stack through the runner of tests/}
 
 x-authentik: &authentik
+  labels: *labels
   build:
     context: authentik
   user: "1000:1000"
@@ -36,6 +42,7 @@ x-dhparam: &dhparam
 services:
 
   authentik-db:
+    labels: *labels
     image: postgres:latest
     user: postgres:postgres
     environment:
@@ -60,6 +67,8 @@ services:
     command: worker
 
   oauth2-proxy:
+    labels: *labels
+    user: "65532:65532"
     image: quay.io/oauth2-proxy/oauth2-proxy:latest
     # exits until the blueprint has created the provider it discovers
     restart: on-failure
@@ -91,6 +100,8 @@ services:
 
   # --- the oauth2-proxy of the HTTPS host, with the default secure cookie ---
   oauth2-proxy-tls:
+    labels: *labels
+    user: "65532:65532"
     image: quay.io/oauth2-proxy/oauth2-proxy:latest
     restart: on-failure
     environment:
@@ -103,6 +114,7 @@ services:
   # --- a self-signed certificate for the host secure, made when the stack is
   #     built; an empty volume takes it from the first container that mounts it
   tls-files:
+    labels: *labels
     build:
       context: tls
     volumes:
@@ -115,7 +127,8 @@ services:
   #     entry of protected covers; secure is served over HTTPS; the
   #     invalid entry before them must be ignored ------------------------------
   revproxy-oidc:
-    image: mwaeckerlin/reverse-proxy
+    labels: *labels
+    image: ${E2E_IMAGE:?run the stack through the runner of tests/}
     build:
       context: ../..
     environment:
@@ -159,7 +172,8 @@ services:
   # --- the same without stripping the headers on hosts without OIDC; the
   #     exempted passprotected/hook still removes them ----------------------
   revproxy-oidc-pass:
-    image: mwaeckerlin/reverse-proxy
+    labels: *labels
+    image: ${E2E_IMAGE:?run the stack through the runner of tests/}
     environment:
       <<: *dhparam
       OIDC_AUTH_STRIP_HEADERS: "off"
@@ -177,10 +191,12 @@ services:
       - revproxy-oidc
 
   echo:
+    labels: *labels
     build:
       context: echo
 
   test-runner:
+    labels: *labels
     build:
       context: runner
     profiles:
@@ -196,6 +212,11 @@ services:
 
 volumes:
   tls:
+    labels: *labels
+
+networks:
+  default:
+    labels: *labels
 
 secrets:
   authentik_secret_key:

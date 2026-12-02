@@ -1,4 +1,6 @@
-# Changelog
+- 2026-12-01 **2.0.12**
+    - `npm test` no longer builds the product image before its checks, which build their own private test image; the extra build resolved the parent images again and could build the whole image a second time in the pipeline
+    - Publication diagrams show the run-specific architecture tags and explain that these staging tags remain in the registry. Runtime tags keep their existing names.
 
 - 2026-12-01 **2.0.11**
     - The maintenance, not found and no-access pages of a configured host are sent as `text/html; charset=utf-8`; curl, scripts and monitoring checks, which read no meta tag, showed «Dienst nicht verfÃ¼gbar» before
