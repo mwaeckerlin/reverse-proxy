@@ -7,4 +7,5 @@ RUN chown tester:tester /tests
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --root-user-action=ignore -r requirements.txt
 COPY --chown=tester:tester . .
+COPY --from=e2e --chown=tester:tester proxy_header.py .
 USER tester

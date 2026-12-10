@@ -29,6 +29,7 @@
 
  */
 
+#include <arpa/inet.h>
 #include <sys/inotify.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -83,7 +84,7 @@ static vector<string> tokens(const string &s) {
 
 // ------------------------------------------------------------- settings ---
 // Values rendered into the template as ${NAME}, OIDC_AUTH_COOKIE_NAME among them
-// (conf.d/oidc.conf), and OIDC_AUTH_STRIP_HEADERS, which run-nginx reads itself. The first four belong to the template of
+// (conf.d/oidc.conf), and OIDC_AUTH_STRIP_HEADERS and PROXY_PROTOCOL, which run-nginx reads itself. The first four belong to the template of
 // mwaeckerlin/nginx, whose environment the final stage does not inherit. An
 // invalid value is replaced by the default with a warning, so it can neither
 // break the configuration nor inject a directive.
@@ -91,7 +92,7 @@ static vector<string> tokens(const string &s) {
 // Header: the characters mwaeckerlin/nginx allows for X_ROBOTS_TAG in envwrap,
 // and the empty value, for which nginx sends no header. Name: a cookie name of
 // letters, digits, `_` and `-`, which stands in a regular expression as it is.
-enum class Kind { Number, Size, Time, Buffers, Header, Switch, Name };
+enum class Kind { Number, Size, Time, Buffers, Header, Switch, YesNo, Name };
 
 struct Setting {
   const char *name;
@@ -113,6 +114,7 @@ static const Setting SETTINGS[] = {
     {"HSTS_MAX_AGE", "31536000", Kind::Number},
     {"OIDC_AUTH_STRIP_HEADERS", "on", Kind::Switch},
     {"OIDC_AUTH_COOKIE_NAME", "_oauth2_proxy", Kind::Name},
+    {"PROXY_PROTOCOL", "no", Kind::YesNo},
 };
 
 // Length of the leading run of digits.
@@ -153,6 +155,8 @@ static bool validValue(const string &s, Kind kind) {
                                "0123456789 ,:._+/-") == string::npos;
   case Kind::Switch:
     return s == "on" || s == "off";
+  case Kind::YesNo:
+    return s == "yes" || s == "no";
   case Kind::Name:
     return s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                                "0123456789_-") == string::npos;
@@ -313,6 +317,119 @@ static vector<Rule> collectRules() {
   for (const auto &f : fileRules)
     rules.push_back(f);
   return rules;
+}
+
+// ---------------------------------------------------- client address ---
+// PROXY_PROTOCOL=yes gives every server block on 8080 and 8443 a twin on the
+// port 10000 higher, which accepts only connections that open with a PROXY
+// header v1 or v2. When such a connection comes from a network of
+// PROXY_TRUSTED_NETWORKS, the client address of the header replaces the
+// address of the connection, in the log and in X-Real-IP and X-Forwarded-For.
+// nginx sets the source of the client address per server block, never per
+// listener, so the PROXY ports have server blocks of their own.
+//
+// FORWARDED_TRUSTED_NETWORKS, the setting of mwaeckerlin/nginx, does the same
+// on 8080 and 8443 with the X-Forwarded-For header of a proxy in front. Its
+// lines stand at http level; the PROXY server blocks replace them with their
+// own, because the two lists trust different senders.
+
+static const int PROXY_PORT_OFFSET = 10000;
+static const char *PROXY_DEFAULT_FILE = "/etc/nginx/conf.d/proxy-protocol.conf";
+static const char *FORWARDED_FILE = "/etc/nginx/conf.d/forwarded.conf";
+static const char *DEFAULT_TRUSTED_NETWORKS = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
+static bool proxyProtocol() { return env("PROXY_PROTOCOL") == "yes"; }
+
+// the set_real_ip_from and real_ip_header lines of the PROXY server blocks
+static string g_proxyRealip;
+
+// The listen directive of a server block on a port, and for its PROXY twin the
+// PROXY port with the lines that take the client address from the header;
+// options such as " ssl" apply to both.
+static string listener(int port, bool proxy, const string &options = "") {
+  if (!proxy)
+    return "  listen " + to_string(port) + options + ";\n";
+  return "  listen " + to_string(port + PROXY_PORT_OFFSET) + options + " proxy_protocol;\n" +
+         g_proxyRealip;
+}
+
+// An IPv4 or IPv6 address with an optional prefix length.
+static bool validNetwork(const string &network) {
+  const auto slash = network.find('/');
+  const string address = network.substr(0, slash);
+  unsigned char parsed[sizeof(in6_addr)];
+  size_t bits;
+  if (inet_pton(AF_INET, address.c_str(), parsed) == 1)
+    bits = 32;
+  else if (inet_pton(AF_INET6, address.c_str(), parsed) == 1)
+    bits = 128;
+  else
+    return false;
+  if (slash == string::npos)
+    return true;
+  const string prefix = network.substr(slash + 1);
+  return !prefix.empty() && prefix.size() <= 3 && digits(prefix) == prefix.size() &&
+         stoul(prefix) <= bits;
+}
+
+// The entries of a list of networks, separated by commas or spaces. An entry
+// that is no network stops the start, so a mistyped list can neither trust
+// the wrong senders nor add a directive.
+static vector<string> networks(const string &name, string value) {
+  replace(value.begin(), value.end(), ',', ' ');
+  vector<string> out;
+  for (const auto &network : tokens(value)) {
+    if (!validNetwork(network))
+      throw runtime_error("invalid " + name + " entry '" + network +
+                          "': it must be an IPv4 or IPv6 address with an optional prefix length");
+    out.push_back(network);
+  }
+  return out;
+}
+
+// PROXY_TRUSTED_NETWORKS; a value without entries takes the private networks of
+// RFC 1918, so a PROXY server block never stays without its own list and
+// inherits the one of FORWARDED_TRUSTED_NETWORKS.
+static vector<string> proxyTrustedNetworks() {
+  const auto listed = networks("PROXY_TRUSTED_NETWORKS", env("PROXY_TRUSTED_NETWORKS"));
+  return listed.empty() ? networks("PROXY_TRUSTED_NETWORKS", DEFAULT_TRUSTED_NETWORKS) : listed;
+}
+
+// Both lists are checked before anything is written. With PROXY_PROTOCOL=yes,
+// the default server of the PROXY port 18080 answers a host without a rule the
+// way the default server of mwaeckerlin/nginx does on 8080.
+static void writeClientAddress() {
+  const auto forwarded = networks("FORWARDED_TRUSTED_NETWORKS", env("FORWARDED_TRUSTED_NETWORKS"));
+  const auto proxy = proxyTrustedNetworks();
+  error_code ec;
+  fs::remove(FORWARDED_FILE, ec);
+  fs::remove(PROXY_DEFAULT_FILE, ec);
+  fs::create_directories(fs::path(FORWARDED_FILE).parent_path());
+  if (!forwarded.empty()) {
+    ofstream out(FORWARDED_FILE);
+    for (const auto &network : forwarded)
+      out << "set_real_ip_from " << network << ";\n";
+    out << "real_ip_header X-Forwarded-For;\n"
+           "real_ip_recursive on;\n";
+    if (!out.flush())
+      throw runtime_error(string("cannot write ") + FORWARDED_FILE);
+  }
+  g_proxyRealip.clear();
+  if (!proxyProtocol())
+    return;
+  for (const auto &network : proxy)
+    g_proxyRealip += "  set_real_ip_from " + network + ";\n";
+  g_proxyRealip += "  real_ip_header proxy_protocol;\n";
+  const string port = to_string(8080 + PROXY_PORT_OFFSET);
+  ofstream out(PROXY_DEFAULT_FILE);
+  out << "server {\n"
+      << "  listen " << port << " proxy_protocol default_server;\n"
+      << "  listen [::]:" << port << " proxy_protocol default_server;\n"
+      << g_proxyRealip
+      << "  include /etc/nginx/default-server.conf;\n"
+      << "}\n";
+  if (!out.flush())
+    throw runtime_error(string("cannot write ") + PROXY_DEFAULT_FILE);
 }
 
 // -------------------------------------------------- server generation ------
@@ -602,11 +719,10 @@ static const char *SERVER_COMMON = "  if ($request_uri ~* \"^[^?]*(/|\\x5c|%2f|%
                                  "    root /etc/nginx/error;\n"
                                  "  }\n";
 
-static string writeHTTP(const string &server, const string &content) {
+static string writeHTTP(const string &server, const string &content, bool proxy) {
   ostringstream o;
   o << "server { # redirect www to non-www\n"
-       "  listen 8080;\n"
-       "  server_name www." << server << ";\n"
+    << listener(8080, proxy) << "  server_name www." << server << ";\n"
        "  location /.well-known/acme-challenge/ {\n"
        "      alias /acme/.well-known/acme-challenge/;\n"
        "  }\n"
@@ -616,8 +732,7 @@ static string writeHTTP(const string &server, const string &content) {
        "  }\n"
        "}\n"
        "server {\n"
-       "  listen 8080;\n"
-       "  server_name " << server << ";\n"
+    << listener(8080, proxy) << "  server_name " << server << ";\n"
        "  set $port 8080;\n"
     << SERVER_COMMON << content
     << "  location /.well-known/acme-challenge/ {\n"
@@ -632,12 +747,11 @@ static vector<string> g_generated; // server.d files written by the previous run
 // HTTPS variant: served when a certificate for the domain exists and SSL is not
 // disabled. http (and www) is redirected to https. Falls back to writeHTTP until
 // the certificate appears, so a domain works before Let's Encrypt has issued it.
-static string writeHTTPS(const string &server, const string &content) {
+static string writeHTTPS(const string &server, const string &content, bool proxy) {
   const string live = "/etc/letsencrypt/live/" + server;
   ostringstream o;
   o << "server { # redirect http to https\n"
-       "  listen 8080;\n"
-       "  server_name " << server << " www." << server << ";\n"
+    << listener(8080, proxy) << "  server_name " << server << " www." << server << ";\n"
        "  location /.well-known/acme-challenge/ {\n"
        "      alias /acme/.well-known/acme-challenge/;\n"
        "  }\n"
@@ -647,8 +761,7 @@ static string writeHTTPS(const string &server, const string &content) {
        "  }\n"
        "}\n"
        "server {\n"
-       "  listen 8443 ssl;\n"
-       "  http2 on;\n"
+    << listener(8443, proxy, " ssl") << "  http2 on;\n"
        "  server_name " << server << ";\n"
        "  set $port 8443;\n"
        "  add_header Strict-Transport-Security max-age=" << env("HSTS_MAX_AGE") << " always;\n"
@@ -810,10 +923,14 @@ static void generateServers() {
       content[server] += oauth2Locations(g_oidcHostProxy[server]);
     const string name = server + ".conf";
     ofstream out(fs::path(SERVER_DIR) / name, ios::binary);
-    if (sslEnabled() && hasCertificate(server))
-      out << writeHTTPS(server, content[server]);
-    else
-      out << writeHTTP(server, content[server]);
+    for (const bool proxy : {false, true}) {
+      if (proxy && !proxyProtocol())
+        break;
+      if (sslEnabled() && hasCertificate(server))
+        out << writeHTTPS(server, content[server], proxy);
+      else
+        out << writeHTTP(server, content[server], proxy);
+    }
     g_generated.push_back(name);
   }
 }
@@ -853,6 +970,7 @@ static void ensureDhparam() {
 static void rebuild() {
   applySettings();
   renderTemplate();
+  writeClientAddress();
   writeBasicAuthFromEnvironment();
   readOidcFromEnvironment();
   ensureDhparam();

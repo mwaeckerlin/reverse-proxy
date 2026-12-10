@@ -46,6 +46,8 @@ x-proxy: &proxy
       condition: service_started
     slow:
       condition: service_started
+    headers:
+      condition: service_started
 
 # DH parameters are generated at start; a tiny key keeps these HTTP-only tests
 # fast (they never terminate TLS, so the size is irrelevant here).
@@ -82,6 +84,29 @@ services:
       # the backend's own redirects are rewritten to the public host, except
       # for the hosts listed here
       PROXY_REDIRECT_OFF: redirect-off
+
+  # --- PROXY protocol on 18080; the test runner is in a network of the
+  #     default PROXY_TRUSTED_NETWORKS ----------------------------------------
+  revproxy-proxy-protocol:
+    <<: *proxy
+    environment:
+      <<: *dhparam
+      PROXY_PROTOCOL: "yes"
+      FORWARD: |-
+        whoami headers:8080
+
+  # --- the same, but the test runner is in none of the trusted networks, so
+  #     the address of its PROXY header must not be used; for X-Forwarded-For
+  #     on 8080 the private networks are trusted, the runner among them -------
+  revproxy-proxy-untrusted:
+    <<: *proxy
+    environment:
+      <<: *dhparam
+      PROXY_PROTOCOL: "yes"
+      PROXY_TRUSTED_NETWORKS: "192.0.2.0/24, 2001:db8::/32"
+      FORWARDED_TRUSTED_NETWORKS: "10.0.0.0/8,172.16.0.0/12, 192.168.0.0/16"
+      FORWARD: |-
+        whoami headers:8080
 
   # --- the files the proxies and backends read: an empty volume takes the
   #     content its first container has at the mount point, here the files of
@@ -273,6 +298,13 @@ services:
                 self.wfile.write(body)
         http.server.ThreadingHTTPServer(('', 8080), H).serve_forever()
 
+  # Backend that answers with the request headers it received, so a test sees
+  # the X-Real-IP and X-Forwarded-For the proxy sent.
+  headers:
+    labels: *labels
+    build:
+      context: ../e2e-oidc/echo
+
   # Just a dummy, not a web server: nothing listens, so the proxy answers with
   # its 502 maintenance page.
   doesnotrun:
@@ -298,6 +330,8 @@ services:
       - revproxy-auth-env
       - revproxy-limits
       - revproxy-reload
+      - revproxy-proxy-protocol
+      - revproxy-proxy-untrusted
     environment:
       REVPROXY_URL:   http://reverse-proxy:8080
       FILE_URL:       http://revproxy-file:8080
@@ -308,6 +342,8 @@ services:
       AUTH_ENV_URL:   http://revproxy-auth-env:8080
       LIMITS_URL:     http://revproxy-limits:8080
       RELOAD_URL:     http://revproxy-reload:8080
+      PROXY_PROTOCOL_URL: http://revproxy-proxy-protocol:8080
+      UNTRUSTED_URL:  http://revproxy-proxy-untrusted:8080
     volumes:
       - reloadcfg:/reload-config
     command: ["pytest", "-v", "--tb=short"]

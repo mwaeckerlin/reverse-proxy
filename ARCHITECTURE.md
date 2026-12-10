@@ -93,8 +93,10 @@ le --> proxy : /etc/letsencrypt, /acme
 
 | Interface | Protocol or form | Direction | Features |
 | --- | --- | --- | --- |
-| Port 8080 | HTTP | in | F1 to F3, F9, F13 |
-| Port 8443 | HTTPS | in | F13, F12 |
+| Port 8080 | HTTP; with `FORWARDED_TRUSTED_NETWORKS` the client address from `X-Forwarded-For` of a listed proxy | in | F1 to F3, F9, F13, F25 |
+| Port 8443 | HTTPS; with `FORWARDED_TRUSTED_NETWORKS` as on 8080 | in | F13, F12, F25 |
+| Port 18080 | PROXY protocol header v1 or v2, then HTTP as on 8080; with `PROXY_PROTOCOL=yes` | in | F24 |
+| Port 18443 | PROXY protocol header v1 or v2, then HTTPS as on 8443; with `PROXY_PROTOCOL=yes` | in | F24 |
 | Backend | HTTP to `host:port/base` | out | F1, F11 |
 | Environment at start | `FORWARD`, `REDIRECT`, `BASIC_AUTH`, limits | in | F4, F18, F19 |
 | `/config/reverse-proxy.conf` | rule file, watched | in | F5, F7 |
@@ -215,7 +217,7 @@ arm64 --> img : latest-run<run-id>-arm64
 
 | Element | Value |
 | --- | --- |
-| Ports | 8080 and 8443, for example `80:8080` and `443:8443`, published on every address of the host, or on the one address `BIND_ADDRESS` names |
+| Ports | 8080 and 8443, for example `80:8080` and `443:8443`, published on every address of the host, or on the one address `BIND_ADDRESS` names; with `PROXY_PROTOCOL=yes` also 18080 and 18443, for the load balancer in front alone |
 | Volumes | `/etc/letsencrypt` and `/acme`, shared with `mwaeckerlin/letsencrypt`; `/config` and `/etc/nginx/basic-auth`, optional |
 | User | `somebody` of the [runtime base](#runtime-base) |
 | Networks | one network per backend, shared with that backend only |

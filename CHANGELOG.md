@@ -1,3 +1,8 @@
+- 2026-12-10 **2.0.15**
+    - `PROXY_PROTOCOL=yes` opens `18080` and `18443` beside `8080` and `8443` for connections that start with a PROXY protocol header v1 or v2, such as from HAProxy in front of a Docker Swarm; from an address of `PROXY_TRUSTED_NETWORKS`, default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, the client address of the header stands in the access log and reaches the backends in `X-Real-IP` and `X-Forwarded-For`; an entry of `PROXY_TRUSTED_NETWORKS` that is no address stops the start
+    - `FORWARDED_TRUSTED_NETWORKS` of `mwaeckerlin/nginx` takes the client address on `8080` and `8443` from `X-Forwarded-For` of a listed proxy; empty by default, and never on the PROXY ports
+    - Built on `mwaeckerlin/nginx` 1.3.15, whose access log names the client address
+
 - 2026-12-10 **2.0.14**
     - The submodule `letsencrypt` is at 2.0.8, whose README explains domain grouping, first issuance against staging, scheduled renewal and how to check the certificate the web server serves.
 

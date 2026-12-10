@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/reverse-proxy",
-  "version": "2.0.14",
+  "version": "2.0.15",
   "scripts": {
     "build": "docker compose build",
     "build:doc": "plantuml -tsvg ARCHITECTURE.md",

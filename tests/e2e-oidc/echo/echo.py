@@ -1,4 +1,4 @@
-"""Backend of the OIDC e2e stack: answers every GET and POST with the method,
+"""Backend of the e2e stacks: answers every GET and POST with the method,
 path, request headers and request body as JSON, the values of a repeated header
 joined by ", ", and a WebSocket upgrade with one text message that carries the
 X-Auth-Request-User of the upgrade request and the first message it receives.

@@ -135,7 +135,8 @@ services:
         volume:
           nocopy: true
 
-  # The same proxy with its own HSTS lifetime, on the second certificate.
+  # The same proxy with its own HSTS lifetime, on the second certificate, and
+  # with the PROXY protocol listeners on 18080 and 18443.
   reverse-proxy-hsts:
     labels: *labels
     image: ${E2E_IMAGE:?run the stack through the runner of tests/}
@@ -146,6 +147,8 @@ services:
         condition: service_started
       backend:
         condition: service_started
+      headers:
+        condition: service_started
       fix-permission:
         condition: service_completed_successfully
       test-files:
@@ -153,8 +156,10 @@ services:
     environment:
       FORWARD: |-
         hsts.example.com backend:8080
+        hsts.example.com/headers headers:8080
       DHPARAM_FILE: /test-files/dhparam.pem
       HSTS_MAX_AGE: "600"
+      PROXY_PROTOCOL: "yes"
     networks:
       default:
         aliases:
@@ -195,10 +200,19 @@ services:
     user: "82:82"
     image: php:8-fpm-alpine
 
+  # answers with the request headers it received
+  headers:
+    labels: *labels
+    build:
+      context: ../e2e-oidc/echo
+
   test-runner:
     labels: *labels
     build:
       context: .
+      # the PROXY header helper of the HTTP suite
+      additional_contexts:
+        e2e: ../e2e
     profiles:
       - runner
     depends_on:

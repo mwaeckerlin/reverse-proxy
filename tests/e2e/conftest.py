@@ -23,9 +23,11 @@ BADREALM_URL = os.environ.get("BADREALM_URL", "http://revproxy-auth-badrealm:808
 AUTH_ENV_URL = os.environ.get("AUTH_ENV_URL", "http://revproxy-auth-env:8080")
 LIMITS_URL   = os.environ.get("LIMITS_URL",   "http://revproxy-limits:8080")
 RELOAD_URL   = os.environ.get("RELOAD_URL",   "http://revproxy-reload:8080")
+PROXY_PROTOCOL_URL = os.environ.get("PROXY_PROTOCOL_URL", "http://revproxy-proxy-protocol:8080")
+UNTRUSTED_URL = os.environ.get("UNTRUSTED_URL", "http://revproxy-proxy-untrusted:8080")
 
 ALL_PROXIES = [REVPROXY_URL, FILE_URL, MIXED_URL, AUTH_URL, REALM_URL, BADREALM_URL,
-               AUTH_ENV_URL, LIMITS_URL, RELOAD_URL]
+               AUTH_ENV_URL, LIMITS_URL, RELOAD_URL, PROXY_PROTOCOL_URL, UNTRUSTED_URL]
 
 
 # ----------------------------------------------------------- Helpers -------

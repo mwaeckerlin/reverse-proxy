@@ -113,6 +113,40 @@ _effective() {
     echo "${output}"
 }
 
+# _refused NAME VARIABLE [-e VAR=value ...]: the container stops by itself with a
+# non-zero exit code before nginx starts, and its log names the variable
+_refused() {
+    local name="$1" variable="$2" container started state="" logs attempt
+    shift 2
+    if ! started=$(docker run -d --pull=never "${LABELS[@]}" -e DHPARAM=512 \
+        -e "FORWARD=example.org backend:8080" "$@" "${IMAGE}" 2>&1) || ! _created_id "${started}"; then
+        echo "the container could not be started: ${started}" >> "${FAILURES}"
+        _fail "${name}" "the container could not be started"
+        return
+    fi
+    container="${CONTAINER_ID}"
+    : > "${LIVE}/${container}"
+    for attempt in $(seq 1 "${CONFIG_ATTEMPTS:-60}"); do
+        state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "${container}" 2>&1)
+        [[ "${state}" == exited* ]] && break
+        # an answer that names no state of a container ends the wait; the case fails on it
+        [[ "${state}" =~ ^(created|running|restarting)\  ]] || break
+        sleep "${CONFIG_PAUSE:-1}"
+    done
+    logs=$(docker logs "${container}" 2>&1)
+    if docker rm -f "${container}" > /dev/null 2>&1; then
+        rm -f "${LIVE}/${container}"
+    else
+        echo "the container ${container} could not be removed" >> "${FAILURES}"
+    fi
+    if [[ "${state}" == exited* && "${state}" != "exited 0" && "${logs}" == *"invalid ${variable} entry"* \
+        && "${logs}" != *"STARTING PROCESS NGINX"* ]]; then
+        _pass "${name}"
+    else
+        _fail "${name}" "state '${state}', log: ${logs}"
+    fi
+}
+
 # _expect NAME OUTPUT "LINE..." : every expected text appears in the output
 _expect() {
     local name="$1" output="$2" expected="$3" line
@@ -372,6 +406,88 @@ example.org/alert off')
     else
         _pass "oidc_auth_refused_beside_basic_auth"
     fi
+
+    # PROXY protocol: off by default; with yes every server block on 8080 gets
+    # a twin on 18080 proxy_protocol, the default server too, and the networks
+    # of PROXY_TRUSTED_NETWORKS, default RFC 1918, become set_real_ip_from in
+    # each of them; the log format `full` of mwaeckerlin/nginx names
+    # $proxy_protocol_addr, so only the directives count
+    if grep -qE 'proxy_protocol( default_server)?;|set_real_ip_from|real_ip_header' <<< "${DEFAULTS}"; then
+        _fail "proxy_protocol_default_off" "the configuration without PROXY_PROTOCOL carries a PROXY directive"
+    else
+        _pass "proxy_protocol_default_off"
+    fi
+    PROXY=$(_effective -e PROXY_PROTOCOL=yes)
+    _expect proxy_protocol_rendered "${PROXY}" 'listen 18080 proxy_protocol default_server;
+listen [::]:18080 proxy_protocol default_server;
+include /etc/nginx/default-server.conf;
+set_real_ip_from 10.0.0.0/8;
+set_real_ip_from 172.16.0.0/12;
+set_real_ip_from 192.168.0.0/16;
+real_ip_header proxy_protocol;'
+    PLAIN_SERVERS=$(grep -cxF '  listen 8080;' <<< "${PROXY}")
+    PROXY_SERVERS=$(grep -cxF '  listen 18080 proxy_protocol;' <<< "${PROXY}")
+    if [[ "${PLAIN_SERVERS}" -lt 1 || "${PLAIN_SERVERS}" -ne "${PROXY_SERVERS}" ]]; then
+        _fail "proxy_protocol_every_server" "every generated server block on 8080 needs its twin on 18080 proxy_protocol"
+    else
+        _pass "proxy_protocol_every_server"
+    fi
+    # the PROXY blocks and the PROXY default server each carry the header source,
+    # and no block on 8080 listens on the PROXY port as well
+    AFTER_PLAIN_LISTEN=$(grep -A1 -xF '  listen 8080;' <<< "${PROXY}")
+    if [[ "$(grep -cxF '  real_ip_header proxy_protocol;' <<< "${PROXY}")" -ne $((PROXY_SERVERS + 1)) ]] \
+        || grep -qF 'proxy_protocol' <<< "${AFTER_PLAIN_LISTEN}"; then
+        _fail "proxy_protocol_own_servers" "the PROXY listeners must have server blocks of their own with real_ip_header proxy_protocol"
+    else
+        _pass "proxy_protocol_own_servers"
+    fi
+    NETWORKS=$(_effective -e PROXY_PROTOCOL=yes -e 'PROXY_TRUSTED_NETWORKS=10.0.1.0/24, 2001:db8::/32,192.0.2.7')
+    _expect proxy_trusted_networks_from_environment "${NETWORKS}" 'set_real_ip_from 10.0.1.0/24;
+set_real_ip_from 2001:db8::/32;
+set_real_ip_from 192.0.2.7;
+real_ip_header proxy_protocol;'
+    if grep -qF 'set_real_ip_from 172.16.0.0/12;' <<< "${NETWORKS}"; then
+        _fail "proxy_trusted_networks_replace_default" "the default networks stay beside PROXY_TRUSTED_NETWORKS"
+    else
+        _pass "proxy_trusted_networks_replace_default"
+    fi
+    # a list of commas alone holds no entry and takes the default
+    COMMAS=$(_effective -e PROXY_PROTOCOL=yes -e 'PROXY_TRUSTED_NETWORKS= , ')
+    _expect proxy_trusted_networks_without_entries "${COMMAS}" 'set_real_ip_from 10.0.0.0/8;
+set_real_ip_from 172.16.0.0/12;
+set_real_ip_from 192.168.0.0/16;'
+    _refused proxy_trusted_networks_prefix_refused PROXY_TRUSTED_NETWORKS \
+        -e PROXY_PROTOCOL=yes -e 'PROXY_TRUSTED_NETWORKS=10.0.2.0/24,10.0.0.0/33'
+    _refused proxy_trusted_networks_ipv6_prefix_refused PROXY_TRUSTED_NETWORKS \
+        -e PROXY_PROTOCOL=yes -e 'PROXY_TRUSTED_NETWORKS=::1/129'
+    _refused proxy_trusted_networks_address_refused PROXY_TRUSTED_NETWORKS \
+        -e PROXY_PROTOCOL=yes -e 'PROXY_TRUSTED_NETWORKS=300.1.1.1'
+    _refused proxy_trusted_networks_directive_refused PROXY_TRUSTED_NETWORKS \
+        -e PROXY_PROTOCOL=yes -e 'PROXY_TRUSTED_NETWORKS=10.0.0.0/8;real_ip_header'
+    _refused proxy_trusted_networks_refused_while_off PROXY_TRUSTED_NETWORKS \
+        -e 'PROXY_TRUSTED_NETWORKS=proxy.example.org'
+    BAD_PROXY_SWITCH=$(_effective -e PROXY_PROTOCOL=maybe)
+    if ! grep -qF 'ignoring invalid PROXY_PROTOCOL=maybe, using no' <<< "${BAD_PROXY_SWITCH}" \
+        || ! grep -qF 'proxy_read_timeout' <<< "${BAD_PROXY_SWITCH}" \
+        || grep -qE 'proxy_protocol( default_server)?;|set_real_ip_from|real_ip_header' <<< "${BAD_PROXY_SWITCH}"; then
+        _fail "proxy_protocol_invalid_switch" "PROXY_PROTOCOL=maybe must fall back to no with a warning"
+    else
+        _pass "proxy_protocol_invalid_switch"
+    fi
+
+    # FORWARDED_TRUSTED_NETWORKS of mwaeckerlin/nginx: off by default; a list
+    # takes the client address from X-Forwarded-For at http level
+    if grep -qF 'real_ip_header X-Forwarded-For;' <<< "${DEFAULTS}"; then
+        _fail "forwarded_default_off" "the configuration without FORWARDED_TRUSTED_NETWORKS reads X-Forwarded-For"
+    else
+        _pass "forwarded_default_off"
+    fi
+    FORWARDED=$(_effective -e 'FORWARDED_TRUSTED_NETWORKS=10.0.0.0/8, 2001:db8::/32')
+    _expect forwarded_rendered "${FORWARDED}" 'set_real_ip_from 10.0.0.0/8;
+set_real_ip_from 2001:db8::/32;
+real_ip_header X-Forwarded-For;
+real_ip_recursive on;'
+    _refused forwarded_invalid_refused FORWARDED_TRUSTED_NETWORKS -e 'FORWARDED_TRUSTED_NETWORKS=10.0.0.0/8,proxy'
 fi
 
 echo ""

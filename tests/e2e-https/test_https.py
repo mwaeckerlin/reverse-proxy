@@ -1,11 +1,22 @@
 """The reverse-proxy serves HTTPS with a real certificate obtained by
 mwaeckerlin/letsencrypt from the local Pebble ACME test server, and switches the
 domain from HTTP to HTTPS once the certificate appears (certificate watch).
+The second proxy takes PROXY protocol connections on 18080 and 18443.
 """
+import json
+import socket
+import ssl
+from urllib.parse import urlparse
+
+import pytest
+
 from conftest import DOMAIN, HSTS_URL, https_get, http_get, peer_certificate_der, wait_until
+from proxy_header import ProxyHTTPConnection, ProxyHTTPSConnection, request, v1, v2
 
 from cryptography import x509
 from cryptography.x509.oid import ExtensionOID, NameOID
+
+HSTS_HOST = urlparse(HSTS_URL).hostname
 
 
 def _https_ok():
@@ -69,6 +80,38 @@ def test_hsts_max_age_from_environment():
     assert r.headers.get("Strict-Transport-Security") == "max-age=600"
     own = https_get("/.well-known/acme-challenge/nothing", base=HSTS_URL)
     assert own.headers.get("Strict-Transport-Security") == "max-age=600"
+
+
+def test_proxy_protocol_over_https_sets_the_client_address():
+    # reverse-proxy-hsts runs with PROXY_PROTOCOL=yes; once its certificate is
+    # served, 18443 takes TLS after a PROXY header v1 or v2
+    assert wait_until(_hsts_proxy_ok) is not None
+    for header, client in ((v1("203.0.113.7"), "203.0.113.7"), (v2("198.51.100.9"), "198.51.100.9"),
+                           (v2("2001:db8::7"), "2001:db8::7")):
+        response, _ = request(ProxyHTTPSConnection(HSTS_HOST, 18443, header), HSTS_HOST, "/headers/")
+        assert response.status == 200, response.body[:300]
+        headers = json.loads(response.body)["headers"]
+        assert headers["x-real-ip"] == client
+        assert headers["x-forwarded-for"] == client
+        assert headers["x-forwarded-proto"] == "https"
+        assert response.getheader("Strict-Transport-Security") == "max-age=600"
+
+
+def test_https_proxy_port_refuses_a_connection_without_header():
+    assert wait_until(_hsts_proxy_ok) is not None
+    context = ssl._create_unverified_context()
+    with pytest.raises(OSError) as refused:
+        with socket.create_connection((HSTS_HOST, 18443), timeout=10) as sock:
+            context.wrap_socket(sock, server_hostname=HSTS_HOST)
+    # the port is open and closes the connection, it does not refuse it
+    assert not isinstance(refused.value, ConnectionRefusedError)
+
+
+def test_http_proxy_port_redirects_to_https():
+    assert wait_until(_hsts_proxy_ok) is not None
+    response, _ = request(ProxyHTTPConnection(HSTS_HOST, 18080, v1("203.0.113.7")), HSTS_HOST)
+    assert response.status == 302
+    assert response.getheader("Location") == f"https://{HSTS_HOST}/"
 
 
 def test_www_over_http_redirects_to_https():

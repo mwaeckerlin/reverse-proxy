@@ -179,8 +179,43 @@ The oauth2-proxy must reach the issuer URL, and so must the browser. Without `OA
 
 To end the Authentik session as well, link sign-out to `/oauth2/sign_out?rd=https://auth.example.com/application/o/reverse-proxy/end-session/`.
 
+### PROXY protocol
+
+Behind a load balancer that forwards TCP, such as HAProxy in front of a Docker Swarm, the proxy sees the address of the load balancer instead of the client. With `PROXY_PROTOCOL=yes` it listens on two more ports, which take the client address from the PROXY protocol header, version 1 or 2, that the load balancer sends at the start of each connection:
+
+| Port | After the PROXY header | Without PROXY header |
+| --- | --- | --- |
+| `18080` | HTTP, as on `8080` | connection closed |
+| `18443` | HTTPS, as on `8443` | connection closed |
+
+Each of them serves the same hosts, rules and pages as its port; `18443` serves a host as soon as `8443` does, once its certificate exists. `8080` and `8443` stay as they are, for containers that connect directly, and answer a PROXY header with 400. With the default `PROXY_PROTOCOL=no` neither `18080` nor `18443` is open. Another value than `yes` or `no` is replaced by `no` with a warning in the container log.
+
+`PROXY_TRUSTED_NETWORKS` lists the addresses or networks of the load balancers, IPv4 or IPv6, separated by commas or spaces, default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`: the private networks of RFC 1918, which hold the bridge and overlay networks Docker creates by default. For a connection from one of them, the client address of the header replaces the address of the connection in the access log and in `X-Real-IP` and `X-Forwarded-For` to the backend. A connection from any other address keeps its own address. A value without entries takes the default. An entry that is no address stops the container before nginx starts, with `invalid PROXY_TRUSTED_NETWORKS entry '<entry>'` in the container log, also while `PROXY_PROTOCOL` is `no`.
+
+```yaml
+environment:
+  PROXY_PROTOCOL: "yes"
+  PROXY_TRUSTED_NETWORKS: 10.0.1.0/24
+```
+
+HAProxy sends the header with `send-proxy` (version 1) or `send-proxy-v2` on the `server` line of a `mode tcp` backend, such as `server proxy reverse-proxy:18443 send-proxy-v2`.
+
+### Proxy in front with X-Forwarded-For
+
+Behind an HTTP proxy, such as another reverse proxy or a CDN, every request comes from the address of that proxy. `FORWARDED_TRUSTED_NETWORKS`, the setting of [mwaeckerlin/nginx](https://github.com/mwaeckerlin/nginx), lists the addresses or networks of those proxies, IPv4 or IPv6, separated by commas or spaces, empty by default:
+
+```yaml
+environment:
+  FORWARDED_TRUSTED_NETWORKS: 10.0.2.0/24
+```
+
+A request on `8080` or `8443` from one of them gets the last address of its `X-Forwarded-For` header that lies in no listed network, or the first address when all of them lie in listed networks. That address stands in the access log and reaches the backend in `X-Real-IP` and as the first address of `X-Forwarded-For`. A request from any other address keeps its own address. With the empty default the proxy ignores the header and passes it on to the backend with the address of the connection appended. `18080` and `18443` trust only `PROXY_TRUSTED_NETWORKS`. An entry that is no address stops the container before nginx starts, with `invalid FORWARDED_TRUSTED_NETWORKS entry '<entry>'` in the container log.
+
 ### Other environment variables
 
+- `PROXY_PROTOCOL`: `yes` opens `18080` and `18443` for connections with a PROXY protocol header, default `no`; see [PROXY protocol](#proxy-protocol).
+- `PROXY_TRUSTED_NETWORKS`: comma separated addresses or networks whose PROXY header sets the client address, default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`; see [PROXY protocol](#proxy-protocol).
+- `FORWARDED_TRUSTED_NETWORKS`: comma separated addresses or networks whose `X-Forwarded-For` header sets the client address on `8080` and `8443`, default empty; see [Proxy in front with X-Forwarded-For](#proxy-in-front-with-x-forwarded-for).
 - `PROXY_REDIRECT_OFF`: whitespace separated list of `host[/base]` for which nginx `proxy_redirect` is turned off. By default, a redirect of the backend to its internal address (`Location: http://backend:8080/x/`) is rewritten to the public host (`http://<host>:8080/x/`); for the listed entries the header passes unchanged.
 - `CLIENT_MAX_BODY_SIZE`: largest request body, default `0` for no limit; a larger body answers 413.
 - `CLIENT_BODY_BUFFER_SIZE`: memory buffer for a request body before nginx writes it to a temporary file, default `128k`.
@@ -202,6 +237,8 @@ Times are seconds, or carry an nginx unit (`ms`, `s`, `m`, `h`, `d`, `w`, `M`, `
 - **Long timeouts** (`PROXY_READ_TIMEOUT=86400`, `PROXY_CONNECT_TIMEOUT`, `PROXY_SEND_TIMEOUT` and `SEND_TIMEOUT` `1200`): long running requests and WebSockets stay open for a day; slow clients and backends hold connections that long. Lower them where no backend needs it.
 - **User headers from the client** (`OIDC_AUTH_STRIP_HEADERS=off`, or no valid `OIDC_AUTH` entry): on locations without OIDC a client can send any `X-Auth-Request-User`, and a backend that trusts it accepts a forged user. Keep the default `on` unless another proxy in front signs the users in and sets these headers.
 - **Unchecked certificate of the oauth2-proxy** (`https://` in an `OIDC_AUTH` entry): the proxy does not verify the certificate of the oauth2-proxy, as for backends. Keep the oauth2-proxy on a network that only the proxy shares.
+- **Trusted networks for the PROXY header** (`PROXY_TRUSTED_NETWORKS`, default every private network of RFC 1918): every container in such a network that reaches `18080` or `18443` can send any client address, which then stands in the access log and reaches the backends in `X-Real-IP` and `X-Forwarded-For`. Name only the network or the addresses of the load balancers, and let no one but the load balancer reach `18080` and `18443`.
+- **Trusted networks for X-Forwarded-For** (`FORWARDED_TRUSTED_NETWORKS`, empty by default): every client in a listed network can send any client address in `X-Forwarded-For`. List only the proxies in front.
 - **Unverified email** (`OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true` in the example): Authentik sends `email_verified` false, and without this setting the oauth2-proxy refuses every user. `X-Auth-Request-Email` then carries an address nobody confirmed; let a backend decide by `X-Auth-Request-User` and `X-Auth-Request-Groups`, never by the email.
 
 ### Security headers
@@ -210,7 +247,7 @@ The proxy is authoritative for two response headers on forwarded requests: `Refe
 
 ## Ports
 
-The reverse proxy listens on port `8080` for HTTP and `8443` for HTTPS. Map them to the public ports in your compose file, e.g. `80:8080` and `443:8443`. The compose file of this repository and the examples below publish them on every address of the host, IPv4 and IPv6, as long as `BIND_ADDRESS` is unset or empty. `BIND_ADDRESS` limits them to one address of the host: `127.0.0.1` serves the local machine alone, an IPv6 address stands in brackets, such as `[::1]`. `0.0.0.0` publishes on every IPv4 address and on no IPv6 address.
+The reverse proxy listens on port `8080` for HTTP and `8443` for HTTPS; with `PROXY_PROTOCOL=yes` also on `18080` and `18443`, for a load balancer that sends a PROXY protocol header, see [PROXY protocol](#proxy-protocol). Map them to the public ports in your compose file, e.g. `80:8080` and `443:8443`. The compose file of this repository and the examples below publish them on every address of the host, IPv4 and IPv6, as long as `BIND_ADDRESS` is unset or empty. `BIND_ADDRESS` limits them to one address of the host: `127.0.0.1` serves the local machine alone, an IPv6 address stands in brackets, such as `[::1]`. `0.0.0.0` publishes on every IPv4 address and on no IPv6 address.
 
 ## Migration from the previous versions
 
