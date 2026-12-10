@@ -1,3 +1,6 @@
+- 2026-12-10 **2.0.14**
+    - The submodule `letsencrypt` is at 2.0.8, whose README explains domain grouping, first issuance against staging, scheduled renewal and how to check the certificate the web server serves.
+
 - 2026-12-02 **2.0.13**
     - The HTTPS e2e stack keeps the owner `somebody` on the certificate and acme volumes: only the helper fills them, and the proxy and letsencrypt containers mount them without a copy from their images, which had replaced the owner with root and made the helper fail. The helper creates `live`, which the images used to bring along. A stack that does not start prints the logs of its services.
     - The submodule `letsencrypt` is at 2.0.7.
