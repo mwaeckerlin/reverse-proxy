@@ -1,3 +1,6 @@
+- 2026-12-14 **2.0.16**
+    - The OIDC test suite signs in through the newest Authentik release; it used the 2026.8 releases before. Before every run it reads the releases of Authentik from GitHub and takes the highest version that is published and not a pre-release. A run that cannot read the release stops before it starts anything, with a message that names the cause, and a run whose release has no image on ghcr yet stops before the build. A token in `GITHUB_TOKEN` or `GH_TOKEN` raises the rate limit of the GitHub API and goes over https to `api.github.com` only.
+
 - 2026-12-10 **2.0.15**
     - `PROXY_PROTOCOL=yes` opens `18080` and `18443` beside `8080` and `8443` for connections that start with a PROXY protocol header v1 or v2, such as from HAProxy in front of a Docker Swarm; from an address of `PROXY_TRUSTED_NETWORKS`, default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, the client address of the header stands in the access log and reaches the backends in `X-Real-IP` and `X-Forwarded-For`; an entry of `PROXY_TRUSTED_NETWORKS` that is no address stops the start
     - `FORWARDED_TRUSTED_NETWORKS` of `mwaeckerlin/nginx` takes the client address on `8080` and `8443` from `X-Forwarded-For` of a listed proxy; empty by default, and never on the PROXY ports

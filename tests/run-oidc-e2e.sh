@@ -8,6 +8,9 @@ set -euo pipefail
 
 COMPOSE_FILE="tests/e2e-oidc/docker-compose.yml"
 cd "$(dirname "$0")/.."
+AUTHENTIK_VERSION=$(python3 tests/authentik-release.py)
+export AUTHENTIK_VERSION
+echo "==> Authentik ${AUTHENTIK_VERSION}, the newest release"
 
 source tests/stack.sh
 stack_use reverse-proxy-oidc-e2e
@@ -36,6 +39,17 @@ cleanup() {
 stack_down || exit 1
 STACK_CLEANUP=cleanup
 trap stack_finish EXIT
+
+# Authentik pushes the image of a release some time after it publishes the release
+AUTHENTIK_IMAGE="ghcr.io/goauthentik/server:${AUTHENTIK_VERSION}"
+if ! MANIFEST=$(docker manifest inspect "${AUTHENTIK_IMAGE}" 2>&1 > /dev/null); then
+    if [[ "${MANIFEST,,}" == *"manifest unknown"* || "${MANIFEST,,}" == *"no such manifest"* ]]; then
+        echo "FAIL  release ${AUTHENTIK_VERSION} has no image on ghcr yet: ${AUTHENTIK_IMAGE} does not exist"
+    else
+        echo "FAIL  ${AUTHENTIK_IMAGE} could not be looked up on ghcr: ${MANIFEST}"
+    fi
+    exit 1
+fi
 
 echo "==> Building test stack..."
 "${COMPOSE[@]}" build --quiet || exit 1

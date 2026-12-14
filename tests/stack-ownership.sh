@@ -12,6 +12,8 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 OWNER="$(printf '%s' "${ROOT}" | sha256sum | cut -c1-8)"
 STACK=reverse-proxy-e2e
 RUNNER=run-e2e.sh
+# far above the seconds a run with the fake docker takes, far below a hang
+LIMIT=120
 
 PASS=0
 FAIL=0
@@ -26,6 +28,7 @@ mkdir "${WORK}/bin"
 cat > "${WORK}/bin/docker" << 'FAKE'
 #!/usr/bin/env bash
 echo "$* [project=${COMPOSE_PROJECT_NAME:-}]" >> "${FAKE_DOCKER_LOG}"
+[[ "$1" == compose && " $* " == *" build "* ]] && echo "env of the build: AUTHENTIK_VERSION=${AUTHENTIK_VERSION:-}" >> "${FAKE_DOCKER_LOG}"
 # compose refuses a file whose ${VAR:?message} variable is unset or empty
 if [[ "$1" == compose ]]; then
     args=("$@")
@@ -145,6 +148,13 @@ case "$1" in
         [[ -n "${FAKE_EXEC_OUT:-}" ]] && printf '%s\n' "${FAKE_EXEC_OUT}"
         [[ -n "${FAKE_EXEC_STATUS:-}" ]] && exit "${FAKE_EXEC_STATUS}" ;;
     start) [[ "${FAKE_START:-ok}" == fail ]] && exit 1 ;;
+    # the image of the Authentik release on ghcr: FAKE_MANIFEST=missing has none yet, fail cannot be looked up
+    manifest)
+        case "${FAKE_MANIFEST:-}" in
+            missing) echo "manifest unknown" >&2; exit 1 ;;
+            fail) echo "Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io: no such host" >&2; exit 1 ;;
+        esac
+        echo '{"schemaVersion": 2}' ;;
     inspect)
         [[ -n "${FAKE_INSPECT_SLEEP:-}" ]] && sleep "${FAKE_INSPECT_SLEEP}"
         printf '%s\n' "${FAKE_HEALTH:-healthy}" ;;
@@ -192,6 +202,9 @@ export PATH="${WORK}/bin:${PATH}"
 export FAKE_DOCKER_LOG="${WORK}/docker.log"
 export FAKE_OWNER="${OWNER}"
 export E2E_LOCK_DIR="${WORK}/locks"
+# the release lookup of tests/run-oidc-e2e.sh reads this answer instead of GitHub
+printf '[{"tag_name": "version/2026.8.7", "draft": false, "prerelease": false}]\n' > "${WORK}/authentik-release.json"
+export AUTHENTIK_RELEASES="file://${WORK}/authentik-release.json"
 
 # a command of the fake log that changes a stack
 _changed() { grep -q -E '^(compose .* )?(down|up|run|build|rm|kill|start|restart|exec|tag|save|image)( |$)' "${FAKE_DOCKER_LOG}"; }
@@ -474,7 +487,7 @@ if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"the container could not be started"* ]
 FAKE_EXEC_OUT=proxy_read_timeout FAKE_RUN_D=none _contract config-contract.sh img:1
 if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"the container could not be started"* ]] && ! grep -q -E '^(exec|logs|rm|stop) ' "${FAKE_DOCKER_LOG}"; then _pass "output_without_an_id_fails_the_contract_and_names_no_container"; else _fail "output_without_an_id_fails_the_contract_and_names_no_container" "exit ${STATUS}: ${OUTPUT: -300}"; fi
 FAKE_EXEC_OUT=proxy_read_timeout FAKE_RUN_D=ok _contract config-contract.sh img:1
-if grep -q "^run -d --pull=never --label claude.machine-run= --label reverse-proxy.e2e-owner=${OWNER_HASH} " "${FAKE_DOCKER_LOG}" && grep -q "^exec ${ZEROS} " "${FAKE_DOCKER_LOG}" && grep -q "^logs ${ZEROS}" "${FAKE_DOCKER_LOG}" && grep -q "^rm -f ${ZEROS}" "${FAKE_DOCKER_LOG}"; then _pass "started_containers_carry_both_labels_and_are_named_and_removed_by_their_id"; else _fail "started_containers_carry_both_labels_and_are_named_and_removed_by_their_id" "$(cat "${FAKE_DOCKER_LOG}")"; fi
+if grep -q "^run -d --pull=never --label claude.machine-run=${PACTA_LOCK_HOLDER_MACHINE:-} --label reverse-proxy.e2e-owner=${OWNER_HASH} " "${FAKE_DOCKER_LOG}" && grep -q "^exec ${ZEROS} " "${FAKE_DOCKER_LOG}" && grep -q "^logs ${ZEROS}" "${FAKE_DOCKER_LOG}" && grep -q "^rm -f ${ZEROS}" "${FAKE_DOCKER_LOG}"; then _pass "started_containers_carry_both_labels_and_are_named_and_removed_by_their_id"; else _fail "started_containers_carry_both_labels_and_are_named_and_removed_by_their_id" "$(cat "${FAKE_DOCKER_LOG}")"; fi
 FAKE_EXEC_OUT=proxy_read_timeout FAKE_RUN_D=ok FAKE_CONTAINER_RM=fail _contract config-contract.sh img:1
 if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"container ${ZEROS} could not be removed"* ]]; then _pass "failed_container_removal_fails_the_contract"; else _fail "failed_container_removal_fails_the_contract" "exit ${STATUS}: ${OUTPUT: -300}"; fi
 # an interrupt in the middle of the first container removes it by its id and keeps the status of the interrupt
@@ -535,6 +548,60 @@ for entry in "run-https-e2e.sh@@reverse-proxy-https-e2e" "run-oidc-e2e.sh@@rever
     fi
     exec 8>&-
 done
+
+# a release lookup on a file that does not exist, or with a tag that names no version, stops tests/run-oidc-e2e.sh
+# before any docker call and names the address it asked
+printf '[{"tag_name": "version/latest", "draft": false, "prerelease": false}]\n' > "${WORK}/authentik-release-no-version.json"
+for entry in "a_missing_file:${WORK}/authentik-release-missing.json" "no_version:${WORK}/authentik-release-no-version.json"; do
+    : > "${FAKE_DOCKER_LOG}"
+    OUTPUT=$(env AUTHENTIK_RELEASES="file://${entry#*:}" timeout "${LIMIT}" bash "${ROOT}/tests/run-oidc-e2e.sh" 2>&1)
+    STATUS=$?
+    name="run-oidc-e2e_release_lookup_with_${entry%%:*}_stops_before_docker"
+    if [[ ${STATUS} -ne 0 && ! -s "${FAKE_DOCKER_LOG}" && "${OUTPUT}" == *"file://${entry#*:}"* ]]; then
+        _pass "${name}"
+    else
+        _fail "${name}" "exit ${STATUS}: ${OUTPUT: -300}; $(cat "${FAKE_DOCKER_LOG}")"
+    fi
+done
+# a green run names the release it read, looks its image up on ghcr before the build, and builds with it
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(env FAKE_PS=own timeout "${LIMIT}" bash "${ROOT}/tests/run-oidc-e2e.sh" 2>&1)
+STATUS=$?
+MANIFEST_LINE=$(grep -n -m 1 -F "manifest inspect ghcr.io/goauthentik/server:2026.8.7 " "${FAKE_DOCKER_LOG}" | cut -d: -f1)
+BUILD_LINE=$(grep -n -m 1 -E "^compose .* build " "${FAKE_DOCKER_LOG}" | cut -d: -f1)
+if [[ ${STATUS} -eq 0 && "${OUTPUT}" == *"==> Authentik 2026.8.7, the newest release"* && -n "${MANIFEST_LINE}" && -n "${BUILD_LINE}" \
+    && ${MANIFEST_LINE} -lt ${BUILD_LINE} && $(grep -c -E "^manifest " "${FAKE_DOCKER_LOG}") -eq 1 \
+    && $(grep -c -x "env of the build: AUTHENTIK_VERSION=2026.8.7" "${FAKE_DOCKER_LOG}") -ge 1 \
+    && $(grep -c "^env of the build: " "${FAKE_DOCKER_LOG}") -eq $(grep -c -x "env of the build: AUTHENTIK_VERSION=2026.8.7" "${FAKE_DOCKER_LOG}") ]]; then
+    _pass "run-oidc-e2e_green_run_builds_the_newest_authentik_release_after_its_image_was_found"
+else
+    _fail "run-oidc-e2e_green_run_builds_the_newest_authentik_release_after_its_image_was_found" "exit ${STATUS}: ${OUTPUT: -300}; $(cat "${FAKE_DOCKER_LOG}")"
+fi
+# a release whose image ghcr does not hold yet, or a lookup that fails, stops the run before the build
+for entry in "missing:release 2026.8.7 has no image on ghcr yet" "fail:could not be looked up on ghcr: Get"; do
+    : > "${FAKE_DOCKER_LOG}"
+    OUTPUT=$(env FAKE_PS=own FAKE_MANIFEST="${entry%%:*}" timeout "${LIMIT}" bash "${ROOT}/tests/run-oidc-e2e.sh" 2>&1)
+    STATUS=$?
+    name="run-oidc-e2e_FAKE_MANIFEST_${entry%%:*}_stops_before_the_build"
+    if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"${entry#*:}"* ]] && grep -q -E "^manifest inspect " "${FAKE_DOCKER_LOG}" \
+        && ! grep -q -E "^compose .* (build|up|run) " "${FAKE_DOCKER_LOG}"; then
+        _pass "${name}"
+    else
+        _fail "${name}" "exit ${STATUS}: ${OUTPUT: -300}; $(cat "${FAKE_DOCKER_LOG}")"
+    fi
+done
+# tests/authentik-release.py against a server on 127.0.0.1 that records the headers it receives (tests/authentik-release-test.py)
+if CASES=$(timeout "${LIMIT}" python3 "${ROOT}/tests/authentik-release-test.py" --list 2>&1) && [[ -n "${CASES}" ]]; then
+    for case in ${CASES}; do
+        if OUTPUT=$(timeout "${LIMIT}" python3 "${ROOT}/tests/authentik-release-test.py" "${case}" 2>&1); then
+            _pass "authentik-release_${case}"
+        else
+            _fail "authentik-release_${case}" "${OUTPUT: -300}"
+        fi
+    done
+else
+    _fail "authentik-release_cases_are_listed" "${CASES: -300}"
+fi
 
 # the wrapper removes its private tags on every way out: a signal while the build or the contract still
 # runs in the foreground ends it with 143 and leaves no tag, also when the lookup or the removal fails;
