@@ -53,13 +53,15 @@ def main():
         with urllib.request.urlopen(request, timeout=30) as response:
             releases = json.load(response)
     except urllib.error.HTTPError as error:
-        if github and error.code in (403, 429):
-            if token:
-                limit = "the rate limit of the token in GITHUB_TOKEN or GH_TOKEN is reached"
-            else:
-                limit = "the rate limit of the GitHub API without a token is reached; a GitHub token in GITHUB_TOKEN raises it"
-            sys.exit(f"GitHub refuses the release list at {url} with HTTP {error.code}: {limit}")
-        sys.exit(f"the release list at {url} answers HTTP {error.code} {error.reason}")
+        # closed, since Python 3.15 reports an HTTPError left open as a ResourceWarning
+        with error:
+            if github and error.code in (403, 429):
+                if token:
+                    limit = "the rate limit of the token in GITHUB_TOKEN or GH_TOKEN is reached"
+                else:
+                    limit = "the rate limit of the GitHub API without a token is reached; a GitHub token in GITHUB_TOKEN raises it"
+                sys.exit(f"GitHub refuses the release list at {url} with HTTP {error.code}: {limit}")
+            sys.exit(f"the release list at {url} answers HTTP {error.code} {error.reason}")
     except urllib.error.URLError as error:
         if address.scheme == "file":
             if isinstance(error.reason, FileNotFoundError):

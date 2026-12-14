@@ -95,10 +95,13 @@ def raw_websocket(base: str, path: str, headers: dict, message: str) -> dict:
 def _status(url: str) -> int:
     request = urllib.request.Request(url, method="GET")
     opener = urllib.request.build_opener(NoRedirect)
+    # every answer is closed: Python 3.15 reports an answer or HTTPError left open as an unraisable ResourceWarning
     try:
-        return opener.open(request, timeout=10).status
+        with opener.open(request, timeout=10) as answer:
+            return answer.status
     except urllib.error.HTTPError as error:
-        return error.code
+        with error:
+            return error.code
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

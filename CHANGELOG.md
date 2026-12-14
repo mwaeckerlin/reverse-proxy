@@ -1,3 +1,6 @@
+- 2026-12-14 **2.0.18**
+    - The OIDC test and the lookup of the Authentik release close every HTTP answer they read with Python's urllib. On `python:slim`, now Python 3.15, an answer left open is reported as a warning, and the suite counts a warning as an error, so the first Chromium case of 2.0.17 failed in its setup.
+
 - 2026-12-14 **2.0.17**
     - The test images take the current Python and Playwright releases: the OIDC runner is built on `python:slim` with Playwright, Chromium and Firefox installed by pip and `playwright install`, in place of `mcr.microsoft.com/playwright/python:v1.60.0-noble` with `playwright==1.60.0`, the other test images and services use `python:slim` in place of `python:3.12-slim`, and the PHP backends of the test stacks use `php:fpm-alpine` in place of `php:8-fpm-alpine`. The OIDC runner sets `PIP_ROOT_USER_ACTION=ignore`, so its build prints no warning about pip running as root.
 
