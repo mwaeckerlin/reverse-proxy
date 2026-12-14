@@ -1,3 +1,6 @@
+- 2026-12-14 **2.0.17**
+    - The test images take the current Python and Playwright releases: the OIDC runner is built on `python:slim` with Playwright, Chromium and Firefox installed by pip and `playwright install`, in place of `mcr.microsoft.com/playwright/python:v1.60.0-noble` with `playwright==1.60.0`, the other test images and services use `python:slim` in place of `python:3.12-slim`, and the PHP backends of the test stacks use `php:fpm-alpine` in place of `php:8-fpm-alpine`. The OIDC runner sets `PIP_ROOT_USER_ACTION=ignore`, so its build prints no warning about pip running as root.
+
 - 2026-12-14 **2.0.16**
     - The OIDC test suite signs in through the newest Authentik release; it used the 2026.8 releases before. Before every run it reads the releases of Authentik from GitHub and takes the highest version that is published and not a pre-release. A run that cannot read the release stops before it starts anything, with a message that names the cause, and a run whose release has no image on ghcr yet stops before the build. A token in `GITHUB_TOKEN` or `GH_TOKEN` raises the rate limit of the GitHub API and goes over https to `api.github.com` only.
 

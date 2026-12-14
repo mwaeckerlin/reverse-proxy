@@ -344,13 +344,13 @@ _unprivileged() {
     OUTPUT=$(bash "${ROOT}/tests/unprivileged-contract.sh" "${WORK}/fx" 2>&1)
     STATUS=$?
 }
-_fixture a 'FROM python:3.12-slim\nRUN true\n' Dockerfile
+_fixture a 'FROM python:slim\nRUN true\n' Dockerfile
 _unprivileged
 if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"FAIL  dockerfile_a_Dockerfile_ends_with_a_non_root_user"* ]]; then _pass "dockerfile_without_user_fails"; else _fail "dockerfile_without_user_fails" "exit ${STATUS}: ${OUTPUT}"; fi
-_fixture a 'FROM python:3.12-slim\nUSER root\n' Dockerfile
+_fixture a 'FROM python:slim\nUSER root\n' Dockerfile
 _unprivileged
 if [[ ${STATUS} -ne 0 ]]; then _pass "dockerfile_with_root_user_fails"; else _fail "dockerfile_with_root_user_fails" "exit ${STATUS}: ${OUTPUT}"; fi
-_fixture a 'FROM python:3.12-slim\nUSER app:app\n' Dockerfile
+_fixture a 'FROM python:slim\nUSER app:app\n' Dockerfile
 _unprivileged
 if [[ ${STATUS} -eq 0 ]]; then _pass "dockerfile_with_non_root_user_passes"; else _fail "dockerfile_with_non_root_user_passes" "exit ${STATUS}: ${OUTPUT}"; fi
 _fixture a 'services:\n  helper:\n    image: alpine\n' docker-compose.yml
@@ -377,14 +377,14 @@ _image_rm present fail
 if [[ ${STATUS} -ne 0 ]]; then _pass "failed_image_removal_fails"; else _fail "failed_image_removal_fails" "exit ${STATUS}: ${OUTPUT}"; fi
 
 # an explicit user: decides over the Dockerfile and the image; a later USER decides in a Dockerfile
-_fixture a 'FROM python:3.12-slim\nUSER app\nUSER root\n' Dockerfile
+_fixture a 'FROM python:slim\nUSER app\nUSER root\n' Dockerfile
 _unprivileged
 if [[ ${STATUS} -ne 0 ]]; then _pass "dockerfile_with_a_later_root_user_fails"; else _fail "dockerfile_with_a_later_root_user_fails" "exit ${STATUS}: ${OUTPUT}"; fi
 _fixture a 'FROM mwaeckerlin/product\nUSER root\n' Dockerfile
 _unprivileged
 if [[ ${STATUS} -ne 0 ]]; then _pass "product_dockerfile_with_root_user_fails"; else _fail "product_dockerfile_with_root_user_fails" "exit ${STATUS}: ${OUTPUT}"; fi
 _fixture a 'services:\n  helper:\n    build: .\n    user: root\n' docker-compose.yml
-printf 'FROM python:3.12-slim\nUSER tester\n' > "${WORK}/fx/a/Dockerfile"
+printf 'FROM python:slim\nUSER tester\n' > "${WORK}/fx/a/Dockerfile"
 _unprivileged
 if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"FAIL  compose_a_docker-compose.yml_helper_sets_user"* ]]; then _pass "built_helper_with_user_tester_and_user_root_fails"; else _fail "built_helper_with_user_tester_and_user_root_fails" "exit ${STATUS}: ${OUTPUT}"; fi
 _fixture a 'services:\n  helper:\n    image: alpine\n    user: "0:0"\n' docker-compose.yml
@@ -801,13 +801,13 @@ if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"FAIL  directory_holds_a_dockerfile_or_
 mkdir -p "${WORK}/findbin"
 printf '#!/usr/bin/env bash\nexit 1\n' > "${WORK}/findbin/find"
 chmod +x "${WORK}/findbin/find"
-_fixture a 'FROM python:3.12-slim\nUSER app\n' Dockerfile
+_fixture a 'FROM python:slim\nUSER app\n' Dockerfile
 OUTPUT=$(PATH="${WORK}/findbin:${PATH}" bash "${ROOT}/tests/unprivileged-contract.sh" "${WORK}/fx" 2>&1)
 STATUS=$?
 if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"FAIL  scan_of_dockerfile_files"* && "${OUTPUT}" == *"FAIL  scan_of_compose_files"* ]]; then _pass "failed_search_fails_the_gate"; else _fail "failed_search_fails_the_gate" "exit ${STATUS}: ${OUTPUT}"; fi
 # a file that cannot be read cannot be made unreadable for root, so the two cases need another user
 if [[ "$(id -u)" -ne 0 ]]; then
-    _fixture a 'FROM python:3.12-slim\nUSER app\n' Dockerfile
+    _fixture a 'FROM python:slim\nUSER app\n' Dockerfile
     chmod 000 "${WORK}/fx/a/Dockerfile"
     _unprivileged
     chmod 600 "${WORK}/fx/a/Dockerfile"

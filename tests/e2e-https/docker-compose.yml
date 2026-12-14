@@ -198,7 +198,7 @@ services:
   php-fpm:
     labels: *labels
     user: "82:82"
-    image: php:8-fpm-alpine
+    image: php:fpm-alpine
 
   # answers with the request headers it received
   headers:

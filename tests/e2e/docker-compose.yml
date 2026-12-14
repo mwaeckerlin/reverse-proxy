@@ -248,14 +248,14 @@ services:
   php-fpm:
     labels: *labels
     user: "82:82"
-    image: php:8-fpm-alpine
+    image: php:fpm-alpine
 
   # Barebones backend that sends no security headers of its own: proves the
   # proxy adds them (the mwaeckerlin/nginx backends already send their own).
   plain:
     labels: *labels
     user: "65534:65534"
-    image: python:3.12-slim
+    image: python:slim
     command: ["python", "-m", "http.server", "8080"]
     working_dir: /srv
 
@@ -264,7 +264,7 @@ services:
   redirector:
     labels: *labels
     user: "65534:65534"
-    image: python:3.12-slim
+    image: python:slim
     command:
       - python
       - -c
@@ -282,7 +282,7 @@ services:
   slow:
     labels: *labels
     user: "65534:65534"
-    image: python:3.12-slim
+    image: python:slim
     command:
       - python
       - -c
